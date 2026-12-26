@@ -5,31 +5,37 @@ enum class ScrollMode(val label: String, val shortLabel: String) {
     FOLLOW_SCROLL("As You Scroll", "Manual")
 }
 
+enum class SelectionMode(val label: String, val shortLabel: String) {
+    SELECT("Select Boxes", "Select"),
+    DESELECT("Uncheck Boxes", "Uncheck")
+}
+
 enum class DetectionStrategy(val label: String, val description: String) {
+    SMART_AUTO(
+        "Auto-Detect",
+        "Finds native checkboxes, custom boxes, aligned grids, and list rows automatically."
+    ),
+    CHECKBOXES_ONLY(
+        "Boxes Only",
+        "Strictly taps checkboxes, selection circles, and radio buttons — never taps plain rows."
+    ),
     GRID_TILES(
         "Media Grid",
-        "Finds uniform grid cards (Watch History, Reels, Photos)."
+        "Finds uniform grid tiles (2–5 columns) and targets their corner selection box."
     ),
     LIST_ROWS(
         "List Items",
-        "Finds repeated rows in activity lists, emails, or playlists."
-    ),
-    CHECKBOXES_ONLY(
-        "Checkboxes",
-        "Only taps native Android checkboxes."
-    ),
-    SMART_AUTO(
-        "Auto-Detect",
-        "Automatically picks checkboxes, grid tiles, or list rows."
+        "Finds repeated vertical list rows (emails, files, activity logs, playlists)."
     )
 }
 
 enum class TapAnchor(val label: String, val shortLabel: String) {
-    BOTTOM_RIGHT("Bottom-Right Box", "Bottom-Right"),
-    TOP_RIGHT("Top-Right Circle", "Top-Right"),
-    CENTER("Item Center", "Center"),
-    RIGHT_EDGE("Right Edge Box", "Right Edge"),
-    LEFT_EDGE("Left Edge Box", "Left Edge")
+    AUTO("Auto Box", "Auto"),
+    BOTTOM_RIGHT("Bottom-Right", "Bottom-R"),
+    TOP_RIGHT("Top-Right", "Top-R"),
+    LEFT_EDGE("Left Edge", "Left"),
+    RIGHT_EDGE("Right Edge", "Right"),
+    CENTER("Center", "Center")
 }
 
 data class PlatformProfile(
@@ -47,10 +53,28 @@ data class PlatformProfile(
 data class AutomationConfig(
     val targetCount: Int = 50, // 0 = Unlimited
     val scrollMode: ScrollMode = ScrollMode.AUTO_SCROLL,
+    val selectionMode: SelectionMode = SelectionMode.SELECT,
     val tapDelayMs: Long = 180L,
     val scrollSettleMs: Long = 520L,
     val showTapIndicators: Boolean = true,
-    val activeProfileId: String = "ig_watch_history"
+    val strictBoxOnly: Boolean = false,
+    val pauseOnModalDialog: Boolean = true,
+    val verifyTapState: Boolean = true,
+    val autoMatchProfileByApp: Boolean = true,
+    val activeProfileId: String = "universal_smart"
+)
+
+data class ScanDiagnostics(
+    val totalNodesScanned: Int = 0,
+    val nativeCheckboxesFound: Int = 0,
+    val customBoxesFound: Int = 0,
+    val gridTilesFound: Int = 0,
+    val listRowsFound: Int = 0,
+    val skippedAlreadyInTargetState: Int = 0,
+    val skippedExcluded: Int = 0,
+    val detectedColumns: Int = 0,
+    val usedStrategy: String = "",
+    val summary: String = "Run Preview or Start to inspect the screen."
 )
 
 data class SessionStatus(
@@ -60,15 +84,40 @@ data class SessionStatus(
     val selectedInSession: Int = 0,
     val totalLifetimeSelected: Long = 0L,
     val activePackageName: String = "",
-    val statusMessage: String = "Ready"
+    val matchedProfileName: String = "",
+    val detectedBoxCount: Int = 0,
+    val statusMessage: String = "Ready",
+    val diagnostics: ScanDiagnostics = ScanDiagnostics()
 )
 
 object BuiltInProfiles {
     val defaults: List<PlatformProfile> = listOf(
         PlatformProfile(
+            id = "universal_smart",
+            name = "Any App (Auto)",
+            subtitle = "Auto-detects checkboxes, custom boxes, grids & lists across all apps",
+            packageHint = "",
+            strategy = DetectionStrategy.SMART_AUTO,
+            columns = 0, // 0 = auto-detect column count
+            tapAnchor = TapAnchor.AUTO,
+            isBuiltIn = true,
+            accentColorHex = 0xFF10B981
+        ),
+        PlatformProfile(
+            id = "checkboxes_only",
+            name = "Boxes Only",
+            subtitle = "Strict mode — only taps native & custom checkboxes or circles",
+            packageHint = "",
+            strategy = DetectionStrategy.CHECKBOXES_ONLY,
+            columns = 1,
+            tapAnchor = TapAnchor.AUTO,
+            isBuiltIn = true,
+            accentColorHex = 0xFF6366F1
+        ),
+        PlatformProfile(
             id = "ig_watch_history",
-            name = "Instagram Watch History",
-            subtitle = "3-column grid • Bottom-right checkboxes",
+            name = "Watch History",
+            subtitle = "3-column media grid • Bottom-right selection boxes",
             packageHint = "com.instagram.android",
             strategy = DetectionStrategy.GRID_TILES,
             columns = 3,
@@ -78,9 +127,9 @@ object BuiltInProfiles {
         ),
         PlatformProfile(
             id = "ig_reels_grid",
-            name = "Instagram Reels & Posts",
-            subtitle = "3-column grid • Top-right selection circles",
-            packageHint = "com.instagram.android",
+            name = "Reels & Posts",
+            subtitle = "3-column media grid • Top-right selection circles",
+            packageHint = "",
             strategy = DetectionStrategy.GRID_TILES,
             columns = 3,
             tapAnchor = TapAnchor.TOP_RIGHT,
@@ -89,8 +138,8 @@ object BuiltInProfiles {
         ),
         PlatformProfile(
             id = "photos_grid",
-            name = "Photos & Gallery (4-Col)",
-            subtitle = "4-column photo grid • Top-right circles",
+            name = "Photos (4-Col)",
+            subtitle = "4-column photo grid • Top-right selection circles",
             packageHint = "com.google.android.apps.photos",
             strategy = DetectionStrategy.GRID_TILES,
             columns = 4,
@@ -100,25 +149,25 @@ object BuiltInProfiles {
         ),
         PlatformProfile(
             id = "list_items",
-            name = "Lists, Emails & Playlists",
-            subtitle = "Vertical list rows & native checkboxes",
+            name = "Lists & Emails",
+            subtitle = "Vertical rows with left/right checkboxes or avatars",
             packageHint = "",
             strategy = DetectionStrategy.LIST_ROWS,
             columns = 1,
-            tapAnchor = TapAnchor.RIGHT_EDGE,
+            tapAnchor = TapAnchor.AUTO,
             isBuiltIn = true,
             accentColorHex = 0xFFF59E0B
         ),
         PlatformProfile(
-            id = "universal_smart",
-            name = "Any App (Auto-Detect)",
-            subtitle = "Smart detection across grids & lists",
+            id = "grid_2col",
+            name = "2-Col Cards",
+            subtitle = "2-column cards or videos • Top-right boxes",
             packageHint = "",
-            strategy = DetectionStrategy.SMART_AUTO,
-            columns = 3,
-            tapAnchor = TapAnchor.CENTER,
+            strategy = DetectionStrategy.GRID_TILES,
+            columns = 2,
+            tapAnchor = TapAnchor.TOP_RIGHT,
             isBuiltIn = true,
-            accentColorHex = 0xFF10B981
+            accentColorHex = 0xFF06B6D4
         )
     )
 }

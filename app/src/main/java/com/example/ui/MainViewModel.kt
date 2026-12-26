@@ -15,6 +15,7 @@ import com.example.model.AutomationConfig
 import com.example.model.DetectionStrategy
 import com.example.model.PlatformProfile
 import com.example.model.ScrollMode
+import com.example.model.SelectionMode
 import com.example.model.SessionStatus
 import com.example.model.TapAnchor
 import com.example.service.BulkSelectAccessibilityService
@@ -115,6 +116,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.saveConfig(updated) }
     }
 
+    fun updateSelectionMode(mode: SelectionMode) {
+        val updated = ServiceBridge.config.value.copy(selectionMode = mode)
+        ServiceBridge.updateConfig(updated)
+        viewModelScope.launch { repo.saveConfig(updated) }
+    }
+
     fun updateTimings(tapDelayMs: Long, scrollSettleMs: Long) {
         val updated = ServiceBridge.config.value.copy(
             tapDelayMs = tapDelayMs.coerceIn(70L, 600L),
@@ -126,6 +133,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateShowTapIndicators(show: Boolean) {
         val updated = ServiceBridge.config.value.copy(showTapIndicators = show)
+        ServiceBridge.updateConfig(updated)
+        viewModelScope.launch { repo.saveConfig(updated) }
+    }
+
+    fun updateStrictBoxOnly(enabled: Boolean) {
+        val updated = ServiceBridge.config.value.copy(strictBoxOnly = enabled)
+        ServiceBridge.updateConfig(updated)
+        viewModelScope.launch { repo.saveConfig(updated) }
+    }
+
+    fun updatePauseOnModalDialog(enabled: Boolean) {
+        val updated = ServiceBridge.config.value.copy(pauseOnModalDialog = enabled)
+        ServiceBridge.updateConfig(updated)
+        viewModelScope.launch { repo.saveConfig(updated) }
+    }
+
+    fun updateVerifyTapState(enabled: Boolean) {
+        val updated = ServiceBridge.config.value.copy(verifyTapState = enabled)
+        ServiceBridge.updateConfig(updated)
+        viewModelScope.launch { repo.saveConfig(updated) }
+    }
+
+    fun updateAutoMatchProfile(enabled: Boolean) {
+        val updated = ServiceBridge.config.value.copy(autoMatchProfileByApp = enabled)
         ServiceBridge.updateConfig(updated)
         viewModelScope.launch { repo.saveConfig(updated) }
     }
@@ -144,13 +175,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         columns: Int,
         tapAnchor: TapAnchor
     ) {
+        val safeColumns = columns.coerceIn(0, 5)
+        val colLabel = if (safeColumns == 0) "Auto cols" else "$safeColumns col"
         val newProfile = PlatformProfile(
             id = "custom_${UUID.randomUUID().toString().take(8)}",
             name = name.trim().ifEmpty { "Custom Profile" },
-            subtitle = subtitle.trim().ifEmpty { "${strategy.label} • ${columns} col" },
+            subtitle = subtitle.trim().ifEmpty { "${strategy.label} • $colLabel • ${tapAnchor.shortLabel}" },
             packageHint = packageHint.trim(),
             strategy = strategy,
-            columns = columns.coerceIn(1, 5),
+            columns = safeColumns,
             tapAnchor = tapAnchor,
             isBuiltIn = false,
             accentColorHex = 0xFF3B82F6
@@ -169,7 +202,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val updatedList = profiles.value.filterNot { it.id == profileId && !it.isBuiltIn }
         ServiceBridge.updateProfiles(updatedList)
         if (ServiceBridge.config.value.activeProfileId == profileId) {
-            val fallback = updatedList.firstOrNull()?.id ?: "ig_reels_grid"
+            val fallback = updatedList.firstOrNull()?.id ?: "universal_smart"
             val updatedConfig = ServiceBridge.config.value.copy(activeProfileId = fallback)
             ServiceBridge.updateConfig(updatedConfig)
             viewModelScope.launch { repo.saveConfig(updatedConfig) }
@@ -195,6 +228,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             ServiceBridge.sendCommand(ServiceCommand.StartSelecting)
         }
+    }
+
+    fun previewTargets() {
+        ServiceBridge.sendCommand(ServiceCommand.PreviewTargets)
     }
 
     fun resetSession() {

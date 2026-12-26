@@ -26,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -97,7 +98,26 @@ fun TapSweepApp(
     val sandboxHistory by viewModel.sandboxHistory.collectAsStateWithLifecycle()
     val isDemoSweeping by viewModel.isDemoSweeping.collectAsStateWithLifecycle()
 
-    val activeProfile = profiles.firstOrNull { it.id == config.activeProfileId } ?: profiles.first()
+    val activeProfile = remember(
+        profiles,
+        config.activeProfileId,
+        config.autoMatchProfileByApp,
+        sessionStatus.activePackageName
+    ) {
+        val selected = profiles.firstOrNull { it.id == config.activeProfileId } ?: profiles.first()
+        if (config.autoMatchProfileByApp &&
+            sessionStatus.activePackageName.isNotBlank() &&
+            selected.id == "universal_smart"
+        ) {
+            profiles.firstOrNull {
+                !it.isBuiltIn &&
+                    it.packageHint.isNotBlank() &&
+                    sessionStatus.activePackageName.equals(it.packageHint.trim(), ignoreCase = true)
+            } ?: selected
+        } else {
+            selected
+        }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -186,12 +206,21 @@ fun TapSweepApp(
                             sessionStatus = sessionStatus,
                             isServiceEnabled = isServiceEnabled,
                             onSelectProfile = viewModel::selectProfile,
+                            onAddCustomProfile = viewModel::addCustomProfile,
+                            onDeleteCustomProfile = viewModel::deleteCustomProfile,
+                            onSelectionModeChange = viewModel::updateSelectionMode,
                             onTargetCountChange = viewModel::updateTargetCount,
+                            onStrictBoxOnlyChange = viewModel::updateStrictBoxOnly,
+                            onPauseOnModalDialogChange = viewModel::updatePauseOnModalDialog,
+                            onVerifyTapStateChange = viewModel::updateVerifyTapState,
+                            onAutoMatchProfileChange = viewModel::updateAutoMatchProfile,
+                            onShowTapIndicatorsChange = viewModel::updateShowTapIndicators,
                             onScrollModeChange = viewModel::updateScrollMode,
                             onTimingsChange = viewModel::updateTimings,
                             onLaunchOverlay = viewModel::launchOverlay,
                             onToggleOverlay = viewModel::toggleOverlay,
                             onToggleSelecting = viewModel::toggleSelecting,
+                            onPreviewTargets = viewModel::previewTargets,
                             onResetSession = viewModel::resetSession,
                             onNavigateToSandbox = { navigateTo(AppDestination.PRACTICE.route) }
                         )

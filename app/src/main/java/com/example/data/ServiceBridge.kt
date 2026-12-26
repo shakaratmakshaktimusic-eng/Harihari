@@ -4,6 +4,7 @@ import com.example.model.AutomationConfig
 import com.example.model.BuiltInProfiles
 import com.example.model.PlatformProfile
 import com.example.model.ScrollMode
+import com.example.model.SelectionMode
 import com.example.model.SessionStatus
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +21,7 @@ sealed interface ServiceCommand {
     data object PauseSelecting : ServiceCommand
     data object ResetSession : ServiceCommand
     data object PreviewTargets : ServiceCommand
+    data object CycleProfile : ServiceCommand
 }
 
 object ServiceBridge {
@@ -35,9 +37,26 @@ object ServiceBridge {
     private val _commands = MutableSharedFlow<ServiceCommand>(extraBufferCapacity = 16)
     val commands: SharedFlow<ServiceCommand> = _commands.asSharedFlow()
 
-    fun activeProfile(): PlatformProfile {
-        val currentId = _config.value.activeProfileId
-        return _profiles.value.firstOrNull { it.id == currentId } ?: _profiles.value.first()
+    fun activeProfile(activePackageName: String = _sessionStatus.value.activePackageName): PlatformProfile {
+        val currentConfig = _config.value
+        val allProfiles = _profiles.value
+        val selected = allProfiles.firstOrNull { it.id == currentConfig.activeProfileId }
+            ?: allProfiles.first()
+
+        // If Auto-Match is enabled and the user is on the universal profile, prefer a custom
+        // profile whose packageHint explicitly matches the foreground app.
+        if (currentConfig.autoMatchProfileByApp &&
+            activePackageName.isNotBlank() &&
+            selected.id == "universal_smart"
+        ) {
+            val customMatch = allProfiles.firstOrNull {
+                !it.isBuiltIn &&
+                    it.packageHint.isNotBlank() &&
+                    activePackageName.equals(it.packageHint.trim(), ignoreCase = true)
+            }
+            if (customMatch != null) return customMatch
+        }
+        return selected
     }
 
     fun updateConfig(newConfig: AutomationConfig) {
@@ -63,5 +82,14 @@ object ServiceBridge {
             ScrollMode.AUTO_SCROLL
         }
         _config.value = _config.value.copy(scrollMode = next)
+    }
+
+    fun toggleSelectionMode() {
+        val next = if (_config.value.selectionMode == SelectionMode.SELECT) {
+            SelectionMode.DESELECT
+        } else {
+            SelectionMode.SELECT
+        }
+        _config.value = _config.value.copy(selectionMode = next)
     }
 }

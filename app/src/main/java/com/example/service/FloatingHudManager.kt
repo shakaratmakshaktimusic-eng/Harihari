@@ -2,10 +2,12 @@ package com.example.service
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.PointF
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
@@ -20,15 +22,28 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.model.AutomationConfig
 import com.example.model.ScrollMode
+import com.example.model.SelectionMode
 import com.example.model.SessionStatus
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+data class PreviewTarget(
+    val boxBounds: Rect,
+    val tapX: Float,
+    val tapY: Float,
+    val index: Int,
+    val label: String
+)
 
 class FloatingHudManager(
     private val context: Context,
     private val windowManager: WindowManager,
     private val onTogglePlayPause: () -> Unit,
     private val onToggleMode: () -> Unit,
+    private val onToggleSelectionMode: () -> Unit,
     private val onCycleTarget: () -> Unit,
+    private val onCycleProfile: () -> Unit,
     private val onPreviewTargets: () -> Unit,
     private val onCloseOverlay: () -> Unit
 ) {
@@ -44,9 +59,11 @@ class FloatingHudManager(
 
     private var countChipView: TextView? = null
     private var statusHintView: TextView? = null
+    private var profileBadgeView: TextView? = null
     private var statusDotView: View? = null
     private var playPauseBtn: TextView? = null
     private var modeChipBtn: TextView? = null
+    private var actionChipBtn: TextView? = null
     private var collapsedCountView: TextView? = null
     private var collapsedPlayBtn: TextView? = null
 
@@ -56,8 +73,8 @@ class FloatingHudManager(
         tapIndicatorView?.visibility = View.GONE
     }
 
-    private val previewRingViews = mutableListOf<View>()
-    private val clearPreviewRunnable = Runnable { clearPreviewRings() }
+    private var previewOverlayView: TargetPreviewOverlayView? = null
+    private val clearPreviewRunnable = Runnable { clearPreviewOverlay() }
 
     private fun dp(value: Float): Int = (value * density).toInt()
 
@@ -79,8 +96,8 @@ class FloatingHudManager(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(16f)
-            y = dp(96f)
+            x = dp(12f)
+            y = dp(88f)
         }
 
         val container = FrameLayout(context)
@@ -106,7 +123,7 @@ class FloatingHudManager(
     fun hide() {
         mainHandler.removeCallbacks(hideIndicatorRunnable)
         mainHandler.removeCallbacks(clearPreviewRunnable)
-        clearPreviewRings()
+        clearPreviewOverlay()
 
         tapIndicatorView?.let { runCatching { windowManager.removeView(it) } }
         tapIndicatorView = null
@@ -135,7 +152,7 @@ class FloatingHudManager(
         mainHandler.post {
             val indicator = tapIndicatorView ?: return@post
             val params = tapIndicatorParams ?: return@post
-            val size = dp(32f)
+            val size = dp(34f)
             params.x = (x - size / 2f).toInt()
             params.y = (y - size / 2f).toInt()
 
@@ -149,49 +166,48 @@ class FloatingHudManager(
             runCatching { windowManager.updateViewLayout(indicator, params) }
 
             mainHandler.removeCallbacks(hideIndicatorRunnable)
-            mainHandler.postDelayed(hideIndicatorRunnable, 200L)
+            mainHandler.postDelayed(hideIndicatorRunnable, 220L)
         }
     }
 
-    fun showPreviewTargets(points: List<PointF>) {
+    fun showPreviewTargets(targets: List<PreviewTarget>, isDeselectMode: Boolean = false) {
         mainHandler.post {
-            clearPreviewRings()
-            val size = dp(26f)
-            val color = Color.parseColor("#10B981")
-            points.take(30).forEach { pt ->
-                val ring = View(context).apply {
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(Color.argb(80, 16, 185, 129))
-                        setStroke(dp(2.5f), color)
-                    }
-                }
-                val lp = WindowManager.LayoutParams(
-                    size,
-                    size,
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                    PixelFormat.TRANSLUCENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.START
-                    x = (pt.x - size / 2f).toInt()
-                    y = (pt.y - size / 2f).toInt()
-                }
-                runCatching {
-                    windowManager.addView(ring, lp)
-                    previewRingViews.add(ring)
-                }
+            clearPreviewOverlay()
+            if (targets.isEmpty()) return@post
+
+            val dm = context.resources.displayMetrics
+            val overlay = TargetPreviewOverlayView(
+                context = context,
+                targets = targets.take(40),
+                accentColor = if (isDeselectMode) Color.parseColor("#F59E0B") else Color.parseColor("#10B981"),
+                density = density
+            )
+            val lp = WindowManager.LayoutParams(
+                dm.widthPixels,
+                dm.heightPixels,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+            }
+            runCatching {
+                windowManager.addView(overlay, lp)
+                previewOverlayView = overlay
             }
             mainHandler.removeCallbacks(clearPreviewRunnable)
-            mainHandler.postDelayed(clearPreviewRunnable, 1400L)
+            mainHandler.postDelayed(clearPreviewRunnable, 2400L)
         }
     }
 
-    private fun clearPreviewRings() {
-        previewRingViews.forEach { v -> runCatching { windowManager.removeView(v) } }
-        previewRingViews.clear()
+    private fun clearPreviewOverlay() {
+        previewOverlayView?.let { v -> runCatching { windowManager.removeView(v) } }
+        previewOverlayView = null
     }
 
     fun update(status: SessionStatus, config: AutomationConfig) {
@@ -200,6 +216,9 @@ class FloatingHudManager(
             countChipView?.text = "${status.selectedInSession} / $targetStr"
             collapsedCountView?.text = "${status.selectedInSession}"
             statusHintView?.text = status.statusMessage
+
+            val profileLabel = status.matchedProfileName.ifBlank { "Auto" }
+            profileBadgeView?.text = profileLabel.take(14)
 
             val dotColor = if (status.isSelecting) {
                 Color.parseColor("#10B981")
@@ -212,7 +231,7 @@ class FloatingHudManager(
                 text = if (status.isSelecting) "Pause" else "Start"
                 background = pillDrawable(
                     fillColor = if (status.isSelecting) Color.parseColor("#10B981") else Color.parseColor("#FF5A36"),
-                    radiusDp = 18f
+                    radiusDp = 16f
                 )
             }
 
@@ -224,16 +243,23 @@ class FloatingHudManager(
                 )
             }
 
-            modeChipBtn?.text = if (config.scrollMode == ScrollMode.AUTO_SCROLL) {
-                "Auto"
-            } else {
-                "Manual"
+            modeChipBtn?.text = config.scrollMode.shortLabel
+            actionChipBtn?.apply {
+                text = config.selectionMode.shortLabel
+                background = pillDrawable(
+                    fillColor = if (config.selectionMode == SelectionMode.DESELECT) {
+                        Color.parseColor("#78350F")
+                    } else {
+                        Color.parseColor("#263046")
+                    },
+                    radiusDp = 14f
+                )
             }
         }
     }
 
     private fun setupTapIndicator() {
-        val size = dp(32f)
+        val size = dp(34f)
         val view = View(context).apply {
             visibility = View.GONE
         }
@@ -264,14 +290,14 @@ class FloatingHudManager(
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(20f).toFloat()
-                setColor(Color.parseColor("#EB141824"))
+                setColor(Color.parseColor("#EE111520"))
                 setStroke(dp(1.2f), Color.parseColor("#44FFFFFF"))
             }
-            setPadding(dp(12f), dp(9f), dp(10f), dp(9f))
-            elevation = dp(10f).toFloat()
+            setPadding(dp(11f), dp(9f), dp(10f), dp(9f))
+            elevation = dp(12f).toFloat()
         }
 
-        // Row 1: Drag + Dot + Counter (tap to cycle limit) + Collapse + Close
+        // Row 1: Drag + Dot + Counter + Profile chip + Collapse + Close
         val topRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -281,7 +307,7 @@ class FloatingHudManager(
             text = "⋮⋮"
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setPadding(dp(2f), dp(2f), dp(8f), dp(2f))
+            setPadding(dp(2f), dp(2f), dp(6f), dp(2f))
         }
         attachDragTouch(dragHandle, rootContainer, params)
 
@@ -298,12 +324,24 @@ class FloatingHudManager(
             setTextColor(Color.WHITE)
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            background = pillDrawable(Color.parseColor("#263046"), 12f)
-            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            background = pillDrawable(Color.parseColor("#243047"), 12f)
+            setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
             setOnClickListener { onCycleTarget() }
         }
         countChipView = countChip
+
+        val profileBadge = TextView(context).apply {
+            text = "Auto"
+            setTextColor(Color.parseColor("#93C5FD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = pillDrawable(Color.parseColor("#1E293B"), 10f)
+            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            maxLines = 1
+            setOnClickListener { onCycleProfile() }
+        }
+        profileBadgeView = profileBadge
 
         val collapseBtn = makeMiniIconButton("−") {
             isCollapsed = true
@@ -317,13 +355,15 @@ class FloatingHudManager(
 
         topRow.addView(dragHandle)
         topRow.addView(dot, LinearLayout.LayoutParams(dp(8f), dp(8f)))
-        topRow.addView(spaceView(6f))
+        topRow.addView(spaceView(5f))
         topRow.addView(countChip)
-        topRow.addView(spaceView(6f))
+        topRow.addView(spaceView(5f))
+        topRow.addView(profileBadge)
+        topRow.addView(spaceView(4f))
         topRow.addView(collapseBtn)
         topRow.addView(closeBtn)
 
-        // Row 2: Start/Pause + Auto/Manual + Check Targets
+        // Row 2: Start/Pause + Auto/Manual + Select/Uncheck + Boxes Preview
         val actionRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -334,10 +374,10 @@ class FloatingHudManager(
             text = "Start"
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             gravity = Gravity.CENTER
-            background = pillDrawable(Color.parseColor("#FF5A36"), 18f)
-            setPadding(dp(18f), dp(8f), dp(18f), dp(8f))
+            background = pillDrawable(Color.parseColor("#FF5A36"), 16f)
+            setPadding(dp(15f), dp(7f), dp(15f), dp(7f))
             setOnClickListener { onTogglePlayPause() }
         }
         playPauseBtn = startBtn
@@ -345,19 +385,24 @@ class FloatingHudManager(
         val modeBtn = makeSecondaryChip("Auto") { onToggleMode() }
         modeChipBtn = modeBtn
 
+        val actionBtn = makeSecondaryChip("Select") { onToggleSelectionMode() }
+        actionChipBtn = actionBtn
+
         val previewBtn = makeSecondaryChip("⌖ Boxes") { onPreviewTargets() }
 
         actionRow.addView(startBtn)
-        actionRow.addView(spaceView(6f))
+        actionRow.addView(spaceView(5f))
         actionRow.addView(modeBtn)
-        actionRow.addView(spaceView(6f))
+        actionRow.addView(spaceView(5f))
+        actionRow.addView(actionBtn)
+        actionRow.addView(spaceView(5f))
         actionRow.addView(previewBtn)
 
-        // Row 3: Tiny live status text
+        // Row 3: Live status hint
         val hintTv = TextView(context).apply {
             text = "Tap ⌖ Boxes to preview targets"
-            setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setPadding(dp(2f), dp(6f), dp(2f), 0)
             maxLines = 1
         }
@@ -380,11 +425,11 @@ class FloatingHudManager(
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(24f).toFloat()
-                setColor(Color.parseColor("#EE141824"))
+                setColor(Color.parseColor("#EE111520"))
                 setStroke(dp(1.2f), Color.parseColor("#55FFFFFF"))
             }
-            setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
-            elevation = dp(10f).toFloat()
+            setPadding(dp(7f), dp(5f), dp(9f), dp(5f))
+            elevation = dp(12f).toFloat()
         }
 
         val playBtn = TextView(context).apply {
@@ -403,7 +448,7 @@ class FloatingHudManager(
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            setPadding(dp(8f), dp(4f), dp(6f), dp(4f))
         }
         collapsedCountView = countTv
         attachDragTouch(countTv, rootContainer, params) {
@@ -421,11 +466,11 @@ class FloatingHudManager(
         return TextView(context).apply {
             text = label
             setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            background = pillDrawable(Color.parseColor("#263046"), 16f)
-            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+            background = pillDrawable(Color.parseColor("#263046"), 14f)
+            setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
             setOnClickListener { onClick() }
         }
     }
@@ -434,10 +479,10 @@ class FloatingHudManager(
         return TextView(context).apply {
             text = symbol
             setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             gravity = Gravity.CENTER
-            minimumWidth = dp(30f)
-            minimumHeight = dp(30f)
+            minimumWidth = dp(28f)
+            minimumHeight = dp(28f)
             setPadding(dp(4f), dp(2f), dp(4f), dp(2f))
             setOnClickListener { onClick() }
         }
@@ -470,6 +515,7 @@ class FloatingHudManager(
         var moved = false
 
         handleView.setOnTouchListener { _, event ->
+            val dm = context.resources.displayMetrics
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     initialX = params.x
@@ -483,8 +529,10 @@ class FloatingHudManager(
                     val dx = (event.rawX - initialTouchX).toInt()
                     val dy = (event.rawY - initialTouchY).toInt()
                     if (abs(dx) > 6 || abs(dy) > 6) moved = true
-                    params.x = initialX + dx
-                    params.y = initialY + dy
+                    val maxX = max(0, dm.widthPixels - rootContainer.width)
+                    val maxY = max(dp(24f), dm.heightPixels - rootContainer.height - dp(24f))
+                    params.x = min(maxX, max(0, initialX + dx))
+                    params.y = min(maxY, max(dp(24f), initialY + dy))
                     runCatching { windowManager.updateViewLayout(rootContainer, params) }
                     true
                 }
@@ -494,6 +542,62 @@ class FloatingHudManager(
                 }
                 else -> false
             }
+        }
+    }
+}
+
+private class TargetPreviewOverlayView(
+    context: Context,
+    private val targets: List<PreviewTarget>,
+    private val accentColor: Int,
+    private val density: Float
+) : View(context) {
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(52, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+    }
+
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.2f * density
+        color = accentColor
+    }
+
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.WHITE
+    }
+
+    private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = accentColor
+    }
+
+    private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 10.5f * density
+        typeface = Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.CENTER
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val radius = 6f * density
+        val badgeRadius = 9f * density
+        val dotRadius = 3.2f * density
+
+        for (target in targets) {
+            val r = RectF(target.boxBounds)
+            canvas.drawRoundRect(r, radius, radius, fillPaint)
+            canvas.drawRoundRect(r, radius, radius, strokePaint)
+            canvas.drawCircle(target.tapX, target.tapY, dotRadius, dotPaint)
+
+            val bx = r.left + badgeRadius
+            val by = (r.top - badgeRadius * 0.4f).coerceAtLeast(badgeRadius + 2f)
+            canvas.drawCircle(bx, by, badgeRadius, badgeBgPaint)
+            val textY = by - (badgeTextPaint.descent() + badgeTextPaint.ascent()) / 2f
+            canvas.drawText(target.index.toString(), bx, textY, badgeTextPaint)
         }
     }
 }

@@ -14,6 +14,7 @@ import com.example.model.BuiltInProfiles
 import com.example.model.DetectionStrategy
 import com.example.model.PlatformProfile
 import com.example.model.ScrollMode
+import com.example.model.SelectionMode
 import com.example.model.TapAnchor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -27,9 +28,14 @@ class AutomationPreferencesRepository(private val context: Context) {
     private object Keys {
         val TARGET_COUNT = intPreferencesKey("target_count")
         val SCROLL_MODE = stringPreferencesKey("scroll_mode")
+        val SELECTION_MODE = stringPreferencesKey("selection_mode")
         val TAP_DELAY_MS = longPreferencesKey("tap_delay_ms")
         val SCROLL_SETTLE_MS = longPreferencesKey("scroll_settle_ms")
         val SHOW_TAP_INDICATORS = booleanPreferencesKey("show_tap_indicators")
+        val STRICT_BOX_ONLY = booleanPreferencesKey("strict_box_only")
+        val PAUSE_ON_MODAL_DIALOG = booleanPreferencesKey("pause_on_modal_dialog")
+        val VERIFY_TAP_STATE = booleanPreferencesKey("verify_tap_state")
+        val AUTO_MATCH_PROFILE = booleanPreferencesKey("auto_match_profile")
         val ACTIVE_PROFILE_ID = stringPreferencesKey("active_profile_id")
         val CUSTOM_PROFILES_JSON = stringPreferencesKey("custom_profiles_json")
         val LIFETIME_SELECTED = longPreferencesKey("lifetime_selected")
@@ -40,13 +46,22 @@ class AutomationPreferencesRepository(private val context: Context) {
         val scrollMode = runCatching { ScrollMode.valueOf(scrollModeName) }
             .getOrDefault(ScrollMode.AUTO_SCROLL)
 
+        val selectionModeName = prefs[Keys.SELECTION_MODE] ?: SelectionMode.SELECT.name
+        val selectionMode = runCatching { SelectionMode.valueOf(selectionModeName) }
+            .getOrDefault(SelectionMode.SELECT)
+
         AutomationConfig(
             targetCount = prefs[Keys.TARGET_COUNT] ?: 50,
             scrollMode = scrollMode,
+            selectionMode = selectionMode,
             tapDelayMs = prefs[Keys.TAP_DELAY_MS] ?: 180L,
             scrollSettleMs = prefs[Keys.SCROLL_SETTLE_MS] ?: 520L,
             showTapIndicators = prefs[Keys.SHOW_TAP_INDICATORS] ?: true,
-            activeProfileId = prefs[Keys.ACTIVE_PROFILE_ID] ?: "ig_watch_history"
+            strictBoxOnly = prefs[Keys.STRICT_BOX_ONLY] ?: false,
+            pauseOnModalDialog = prefs[Keys.PAUSE_ON_MODAL_DIALOG] ?: true,
+            verifyTapState = prefs[Keys.VERIFY_TAP_STATE] ?: true,
+            autoMatchProfileByApp = prefs[Keys.AUTO_MATCH_PROFILE] ?: true,
+            activeProfileId = prefs[Keys.ACTIVE_PROFILE_ID] ?: "universal_smart"
         )
     }
 
@@ -64,9 +79,14 @@ class AutomationPreferencesRepository(private val context: Context) {
         context.dataStore.edit { prefs ->
             prefs[Keys.TARGET_COUNT] = config.targetCount
             prefs[Keys.SCROLL_MODE] = config.scrollMode.name
+            prefs[Keys.SELECTION_MODE] = config.selectionMode.name
             prefs[Keys.TAP_DELAY_MS] = config.tapDelayMs
             prefs[Keys.SCROLL_SETTLE_MS] = config.scrollSettleMs
             prefs[Keys.SHOW_TAP_INDICATORS] = config.showTapIndicators
+            prefs[Keys.STRICT_BOX_ONLY] = config.strictBoxOnly
+            prefs[Keys.PAUSE_ON_MODAL_DIALOG] = config.pauseOnModalDialog
+            prefs[Keys.VERIFY_TAP_STATE] = config.verifyTapState
+            prefs[Keys.AUTO_MATCH_PROFILE] = config.autoMatchProfileByApp
             prefs[Keys.ACTIVE_PROFILE_ID] = config.activeProfileId
         }
     }
@@ -114,8 +134,8 @@ class AutomationPreferencesRepository(private val context: Context) {
                         DetectionStrategy.valueOf(obj.optString("strategy", DetectionStrategy.SMART_AUTO.name))
                     }.getOrDefault(DetectionStrategy.SMART_AUTO)
                     val anchor = runCatching {
-                        TapAnchor.valueOf(obj.optString("tapAnchor", TapAnchor.BOTTOM_RIGHT.name))
-                    }.getOrDefault(TapAnchor.BOTTOM_RIGHT)
+                        TapAnchor.valueOf(obj.optString("tapAnchor", TapAnchor.AUTO.name))
+                    }.getOrDefault(TapAnchor.AUTO)
                     add(
                         PlatformProfile(
                             id = obj.getString("id"),
@@ -123,7 +143,7 @@ class AutomationPreferencesRepository(private val context: Context) {
                             subtitle = obj.optString("subtitle", "Custom profile"),
                             packageHint = obj.optString("packageHint", ""),
                             strategy = strategy,
-                            columns = obj.optInt("columns", 3).coerceIn(1, 5),
+                            columns = obj.optInt("columns", 0).coerceIn(0, 5),
                             tapAnchor = anchor,
                             isBuiltIn = false,
                             accentColorHex = obj.optLong("accentColorHex", 0xFF3B82F6)
