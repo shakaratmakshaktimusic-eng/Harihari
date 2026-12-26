@@ -1,0 +1,6 @@
+{
+  "name": "TapSweep",
+  "description": "Cross-app bulk selection assistant that automatically selects items in grids and lists as you scroll or hands-free.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
