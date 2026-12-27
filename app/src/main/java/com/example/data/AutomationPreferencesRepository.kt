@@ -14,6 +14,7 @@ import com.example.model.BuiltInProfiles
 import com.example.model.DetectionStrategy
 import com.example.model.PlatformProfile
 import com.example.model.ScrollMode
+import com.example.model.ScrollStepSize
 import com.example.model.SelectionMode
 import com.example.model.TapAnchor
 import kotlinx.coroutines.flow.Flow
@@ -28,11 +29,13 @@ class AutomationPreferencesRepository(private val context: Context) {
     private object Keys {
         val TARGET_COUNT = intPreferencesKey("target_count")
         val SCROLL_MODE = stringPreferencesKey("scroll_mode")
+        val SCROLL_STEP_SIZE = stringPreferencesKey("scroll_step_size")
         val SELECTION_MODE = stringPreferencesKey("selection_mode")
         val TAP_DELAY_MS = longPreferencesKey("tap_delay_ms")
         val SCROLL_SETTLE_MS = longPreferencesKey("scroll_settle_ms")
         val SHOW_TAP_INDICATORS = booleanPreferencesKey("show_tap_indicators")
         val STRICT_BOX_ONLY = booleanPreferencesKey("strict_box_only")
+        val USE_VISUAL_DETECTION = booleanPreferencesKey("use_visual_detection")
         val PAUSE_ON_MODAL_DIALOG = booleanPreferencesKey("pause_on_modal_dialog")
         val VERIFY_TAP_STATE = booleanPreferencesKey("verify_tap_state")
         val AUTO_MATCH_PROFILE = booleanPreferencesKey("auto_match_profile")
@@ -46,6 +49,10 @@ class AutomationPreferencesRepository(private val context: Context) {
         val scrollMode = runCatching { ScrollMode.valueOf(scrollModeName) }
             .getOrDefault(ScrollMode.AUTO_SCROLL)
 
+        val scrollStepName = prefs[Keys.SCROLL_STEP_SIZE] ?: ScrollStepSize.MEDIUM.name
+        val scrollStepSize = runCatching { ScrollStepSize.valueOf(scrollStepName) }
+            .getOrDefault(ScrollStepSize.MEDIUM)
+
         val selectionModeName = prefs[Keys.SELECTION_MODE] ?: SelectionMode.SELECT.name
         val selectionMode = runCatching { SelectionMode.valueOf(selectionModeName) }
             .getOrDefault(SelectionMode.SELECT)
@@ -53,11 +60,13 @@ class AutomationPreferencesRepository(private val context: Context) {
         AutomationConfig(
             targetCount = prefs[Keys.TARGET_COUNT] ?: 50,
             scrollMode = scrollMode,
+            scrollStepSize = scrollStepSize,
             selectionMode = selectionMode,
             tapDelayMs = prefs[Keys.TAP_DELAY_MS] ?: 180L,
             scrollSettleMs = prefs[Keys.SCROLL_SETTLE_MS] ?: 520L,
             showTapIndicators = prefs[Keys.SHOW_TAP_INDICATORS] ?: true,
             strictBoxOnly = prefs[Keys.STRICT_BOX_ONLY] ?: false,
+            useVisualDetection = prefs[Keys.USE_VISUAL_DETECTION] ?: true,
             pauseOnModalDialog = prefs[Keys.PAUSE_ON_MODAL_DIALOG] ?: true,
             verifyTapState = prefs[Keys.VERIFY_TAP_STATE] ?: true,
             autoMatchProfileByApp = prefs[Keys.AUTO_MATCH_PROFILE] ?: true,
@@ -79,11 +88,13 @@ class AutomationPreferencesRepository(private val context: Context) {
         context.dataStore.edit { prefs ->
             prefs[Keys.TARGET_COUNT] = config.targetCount
             prefs[Keys.SCROLL_MODE] = config.scrollMode.name
+            prefs[Keys.SCROLL_STEP_SIZE] = config.scrollStepSize.name
             prefs[Keys.SELECTION_MODE] = config.selectionMode.name
             prefs[Keys.TAP_DELAY_MS] = config.tapDelayMs
             prefs[Keys.SCROLL_SETTLE_MS] = config.scrollSettleMs
             prefs[Keys.SHOW_TAP_INDICATORS] = config.showTapIndicators
             prefs[Keys.STRICT_BOX_ONLY] = config.strictBoxOnly
+            prefs[Keys.USE_VISUAL_DETECTION] = config.useVisualDetection
             prefs[Keys.PAUSE_ON_MODAL_DIALOG] = config.pauseOnModalDialog
             prefs[Keys.VERIFY_TAP_STATE] = config.verifyTapState
             prefs[Keys.AUTO_MATCH_PROFILE] = config.autoMatchProfileByApp

@@ -5,6 +5,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.example.model.BuiltInProfiles
 import com.example.model.SelectionMode
 import com.example.service.NodeSelectionEngine
+import com.example.service.ScrollAnchor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -625,5 +626,230 @@ class TapSweepCoreTest {
         assertEquals(1030f, result.candidates[0].y, 0.5f)
         assertEquals(110f, result.candidates[1].x, 0.5f)
         assertEquals(1230f, result.candidates[1].y, 0.5f)
+    }
+
+    @Test
+    fun `gallery 4-col grid with all non-clickable tiles detects all tiles and populates tileHints`() {
+        val root = makeNode(Rect(0, 0, screenW, screenH))
+        val scroller = makeNode(
+            bounds = Rect(0, 260, screenW, 2240),
+            className = "androidx.recyclerview.widget.RecyclerView",
+            scrollable = true
+        )
+
+        val tileSize = 260
+        val gap = 8
+        for (row in 0..1) {
+            val top = 400 + row * (tileSize + gap)
+            for (col in 0..3) {
+                val left = 8 + col * (tileSize + gap)
+                val tile = makeNode(
+                    bounds = Rect(left, top, left + tileSize, top + tileSize),
+                    className = "android.widget.ImageView",
+                    clickable = false,
+                    checkable = false,
+                    contentDescription = "Gallery photo R${row}C${col}"
+                ).apply {
+                    isLongClickable = false
+                }
+                shadowOf(scroller).addChild(tile)
+            }
+        }
+        shadowOf(root).addChild(scroller)
+
+        val smartProfile = BuiltInProfiles.defaults.first { it.id == "universal_smart" }
+        val result = NodeSelectionEngine.discover(
+            root = root,
+            profile = smartProfile,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            density = density,
+            overlayRect = null
+        )
+
+        assertFalse(result.isBlockingDialog)
+        assertEquals(8, result.candidates.size)
+        assertEquals(8, result.tileHints.size)
+        assertEquals(4, result.diagnostics.detectedColumns)
+        assertEquals(8, result.scrollAnchors.size)
+    }
+
+    @Test
+    fun `nodes with ACTION_CLICK in actionList despite isClickable false are accepted`() {
+        val root = makeNode(Rect(0, 0, screenW, screenH))
+        val scroller = makeNode(
+            bounds = Rect(0, 260, screenW, 2240),
+            className = "androidx.recyclerview.widget.RecyclerView",
+            scrollable = true
+        )
+
+        // Only 3 tiles (< 4 structural fallback threshold) so acceptance proves ACTION_CLICK is honored
+        val rects = listOf(
+            Rect(6, 540, 354, 1020),
+            Rect(366, 540, 714, 1020),
+            Rect(726, 540, 1074, 1020)
+        )
+        for ((index, rect) in rects.withIndex()) {
+            val tile = makeNode(
+                bounds = rect,
+                className = "android.view.View",
+                clickable = false,
+                checkable = false,
+                contentDescription = "Compose item $index"
+            ).apply {
+                isLongClickable = false
+                addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
+            }
+            shadowOf(scroller).addChild(tile)
+        }
+        shadowOf(root).addChild(scroller)
+
+        val profile = BuiltInProfiles.defaults.first { it.id == "ig_watch_history" }
+        val result = NodeSelectionEngine.discover(
+            root = root,
+            profile = profile,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            density = density,
+            overlayRect = null
+        )
+
+        assertFalse(result.isBlockingDialog)
+        assertEquals(3, result.candidates.size)
+        assertEquals(3, result.tileHints.size)
+    }
+
+    @Test
+    fun `large action_mode_container wrapping grid does not exclude tiles`() {
+        val root = makeNode(Rect(0, 0, screenW, screenH))
+        val actionModeContainer = makeNode(
+            bounds = Rect(0, 0, screenW, screenH),
+            className = "android.widget.FrameLayout",
+            viewId = "com.gallery:id/action_mode_container"
+        )
+        val scroller = makeNode(
+            bounds = Rect(0, 260, screenW, 2240),
+            className = "androidx.recyclerview.widget.RecyclerView",
+            scrollable = true
+        )
+
+        for (col in 0..2) {
+            val left = 6 + col * 360
+            shadowOf(scroller).addChild(
+                makeNode(
+                    bounds = Rect(left, 540, left + 348, 1020),
+                    clickable = true,
+                    viewId = "com.gallery:id/fabric_photo_$col"
+                )
+            )
+        }
+        shadowOf(actionModeContainer).addChild(scroller)
+        shadowOf(root).addChild(actionModeContainer)
+
+        val profile = BuiltInProfiles.defaults.first { it.id == "universal_smart" }
+        val result = NodeSelectionEngine.discover(
+            root = root,
+            profile = profile,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            density = density,
+            overlayRect = null
+        )
+
+        assertFalse(result.isBlockingDialog)
+        assertEquals(3, result.candidates.size)
+        assertEquals(3, result.tileHints.size)
+    }
+
+    @Test
+    fun `photo and video tiles with camera and play descriptions are not excluded`() {
+        val root = makeNode(Rect(0, 0, screenW, screenH))
+        val scroller = makeNode(
+            bounds = Rect(0, 260, screenW, 2240),
+            className = "androidx.recyclerview.widget.RecyclerView",
+            scrollable = true
+        )
+
+        val cameraBox = makeNode(
+            bounds = Rect(80, 420, 152, 492),
+            className = "android.widget.ImageView",
+            clickable = true,
+            contentDescription = "Camera photo taken today, not selected"
+        )
+        val playBox = makeNode(
+            bounds = Rect(80, 620, 152, 692),
+            className = "android.widget.ImageView",
+            clickable = true,
+            contentDescription = "Play video reel, not selected"
+        )
+        val newReelBox = makeNode(
+            bounds = Rect(80, 820, 152, 892),
+            className = "android.widget.ImageView",
+            clickable = true,
+            contentDescription = "New reel, not selected"
+        )
+        val starBox = makeNode(
+            bounds = Rect(80, 1020, 152, 1092),
+            className = "android.widget.ImageView",
+            clickable = true,
+            contentDescription = "Star clip, not selected"
+        )
+
+        shadowOf(scroller).apply {
+            addChild(cameraBox)
+            addChild(playBox)
+            addChild(newReelBox)
+            addChild(starBox)
+        }
+        shadowOf(root).addChild(scroller)
+
+        val profile = BuiltInProfiles.defaults.first { it.id == "universal_smart" }
+        val result = NodeSelectionEngine.discover(
+            root = root,
+            profile = profile,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            density = density,
+            overlayRect = null
+        )
+
+        assertFalse(result.isBlockingDialog)
+        assertEquals(4, result.candidates.size)
+        assertTrue(result.candidates.all { it.sourceLabel == "Custom Box" })
+    }
+
+    @Test
+    fun `measureAnchorScrollDelta returns exact median pixel shift and null when unrelated or unmoved`() {
+        val prev = listOf(
+            ScrollAnchor(key = "d:photo_1", centerY = 1000, centerX = 200, width = 260, height = 260),
+            ScrollAnchor(key = "d:photo_2", centerY = 1300, centerX = 500, width = 260, height = 260),
+            ScrollAnchor(key = "d:photo_3", centerY = 1600, centerX = 800, width = 260, height = 260),
+            ScrollAnchor(key = "d:outlier", centerY = 1900, centerX = 200, width = 260, height = 260)
+        )
+        // Shifts: 500, 492, 508 (agree within 25px -> median 500) + outlier shift 120
+        val curr = listOf(
+            ScrollAnchor(key = "d:photo_1", centerY = 500, centerX = 200, width = 260, height = 260),
+            ScrollAnchor(key = "d:photo_2", centerY = 808, centerX = 500, width = 260, height = 260),
+            ScrollAnchor(key = "d:photo_3", centerY = 1092, centerX = 800, width = 260, height = 260),
+            ScrollAnchor(key = "d:outlier", centerY = 1780, centerX = 200, width = 260, height = 260)
+        )
+
+        assertEquals(500, NodeSelectionEngine.measureAnchorScrollDelta(prev, curr, maxReasonableShiftPx = 1500))
+
+        // Unrelated keys -> null
+        val unrelated = listOf(
+            ScrollAnchor(key = "d:other_1", centerY = 500, centerX = 200, width = 260, height = 260),
+            ScrollAnchor(key = "d:other_2", centerY = 800, centerX = 500, width = 260, height = 260)
+        )
+        assertNull(NodeSelectionEngine.measureAnchorScrollDelta(prev, unrelated, maxReasonableShiftPx = 1500))
+
+        // Unmoved anchors (delta == 0) -> null
+        assertNull(NodeSelectionEngine.measureAnchorScrollDelta(prev, prev, maxReasonableShiftPx = 1500))
+
+        // Implausibly large jump (> maxReasonableShiftPx) -> null
+        assertNull(NodeSelectionEngine.measureAnchorScrollDelta(prev, curr, maxReasonableShiftPx = 100))
+
+        // Backward scroll (negative delta) -> null
+        assertNull(NodeSelectionEngine.measureAnchorScrollDelta(curr, prev, maxReasonableShiftPx = 1500))
     }
 }

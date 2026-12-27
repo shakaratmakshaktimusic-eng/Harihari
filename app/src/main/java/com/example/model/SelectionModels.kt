@@ -5,6 +5,12 @@ enum class ScrollMode(val label: String, val shortLabel: String) {
     FOLLOW_SCROLL("As You Scroll", "Manual")
 }
 
+enum class ScrollStepSize(val label: String, val shortLabel: String, val fraction: Float) {
+    SHORT("Short (32%)", "Short", 0.32f),
+    MEDIUM("Medium (42%)", "Med", 0.42f),
+    TALL("Tall (55%)", "Tall", 0.55f)
+}
+
 enum class SelectionMode(val label: String, val shortLabel: String) {
     SELECT("Select Boxes", "Select"),
     DESELECT("Uncheck Boxes", "Uncheck")
@@ -53,11 +59,13 @@ data class PlatformProfile(
 data class AutomationConfig(
     val targetCount: Int = 50, // 0 = Unlimited
     val scrollMode: ScrollMode = ScrollMode.AUTO_SCROLL,
+    val scrollStepSize: ScrollStepSize = ScrollStepSize.MEDIUM,
     val selectionMode: SelectionMode = SelectionMode.SELECT,
     val tapDelayMs: Long = 180L,
     val scrollSettleMs: Long = 520L,
     val showTapIndicators: Boolean = true,
     val strictBoxOnly: Boolean = false,
+    val useVisualDetection: Boolean = true,
     val pauseOnModalDialog: Boolean = true,
     val verifyTapState: Boolean = true,
     val autoMatchProfileByApp: Boolean = true,
@@ -68,11 +76,14 @@ data class ScanDiagnostics(
     val totalNodesScanned: Int = 0,
     val nativeCheckboxesFound: Int = 0,
     val customBoxesFound: Int = 0,
+    val visualBoxesFound: Int = 0,
     val gridTilesFound: Int = 0,
     val listRowsFound: Int = 0,
     val skippedAlreadyInTargetState: Int = 0,
     val skippedExcluded: Int = 0,
     val detectedColumns: Int = 0,
+    val lastScrollShiftPx: Int = 0,
+    val scrollMethod: String = "",
     val usedStrategy: String = "",
     val summary: String = "Run Preview or Start to inspect the screen."
 )
@@ -135,6 +146,17 @@ object BuiltInProfiles {
             tapAnchor = TapAnchor.TOP_RIGHT,
             isBuiltIn = true,
             accentColorHex = 0xFFE1306C
+        ),
+        PlatformProfile(
+            id = "gallery_photos",
+            name = "Gallery & Photos",
+            subtitle = "Auto-column photo & video grid • Top-right selection circles",
+            packageHint = "",
+            strategy = DetectionStrategy.GRID_TILES,
+            columns = 0,
+            tapAnchor = TapAnchor.TOP_RIGHT,
+            isBuiltIn = true,
+            accentColorHex = 0xFF06B6D4
         ),
         PlatformProfile(
             id = "photos_grid",

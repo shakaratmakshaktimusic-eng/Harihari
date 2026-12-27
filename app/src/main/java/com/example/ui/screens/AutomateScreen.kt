@@ -103,6 +103,7 @@ import com.example.model.DetectionStrategy
 import com.example.model.PlatformProfile
 import com.example.model.ScanDiagnostics
 import com.example.model.ScrollMode
+import com.example.model.ScrollStepSize
 import com.example.model.SelectionMode
 import com.example.model.SessionStatus
 import com.example.model.TapAnchor
@@ -131,11 +132,13 @@ fun AutomateScreen(
     onSelectionModeChange: (SelectionMode) -> Unit,
     onTargetCountChange: (Int) -> Unit,
     onStrictBoxOnlyChange: (Boolean) -> Unit,
+    onUseVisualDetectionChange: (Boolean) -> Unit,
     onPauseOnModalDialogChange: (Boolean) -> Unit,
     onVerifyTapStateChange: (Boolean) -> Unit,
     onAutoMatchProfileChange: (Boolean) -> Unit,
     onShowTapIndicatorsChange: (Boolean) -> Unit,
     onScrollModeChange: (ScrollMode) -> Unit,
+    onScrollStepSizeChange: (ScrollStepSize) -> Unit,
     onTimingsChange: (Long, Long) -> Unit,
     onLaunchOverlay: () -> Unit,
     onToggleOverlay: () -> Unit,
@@ -431,6 +434,17 @@ fun AutomateScreen(
                         modifier = Modifier.padding(vertical = 6.dp)
                     )
                     CompactToggleRow(
+                        title = stringResource(R.string.visual_scanner_title),
+                        subtitle = stringResource(R.string.visual_scanner_desc),
+                        checked = config.useVisualDetection,
+                        onCheckedChange = onUseVisualDetectionChange,
+                        testTag = "switch_visual_detection"
+                    )
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                        modifier = Modifier.padding(vertical = 6.dp)
+                    )
+                    CompactToggleRow(
                         title = "Smart Popup Guard",
                         subtitle = "Only pauses on real modal confirmation popups, never normal Filter/Sort/Remove bars.",
                         checked = config.pauseOnModalDialog,
@@ -503,6 +517,45 @@ fun AutomateScreen(
                                 .weight(1f)
                                 .testTag("mode_follow_scroll_card")
                         )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.scroll_step_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = stringResource(R.string.scroll_step_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ScrollStepSize.entries.forEach { step ->
+                                val selected = config.scrollStepSize == step
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onScrollStepSizeChange(step) },
+                                    label = {
+                                        Text(
+                                            text = step.label,
+                                            style = MaterialTheme.typography.labelLarge
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                    ),
+                                    modifier = Modifier.testTag("scroll_step_${step.name.lowercase()}")
+                                )
+                            }
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(14.dp))
@@ -1062,8 +1115,15 @@ private fun DiagnosticsCard(diagnostics: ScanDiagnostics) {
             DiagnosticStatPill(label = "Scanned", value = diagnostics.totalNodesScanned.toString())
             DiagnosticStatPill(label = "Native", value = diagnostics.nativeCheckboxesFound.toString())
             DiagnosticStatPill(label = "Custom", value = diagnostics.customBoxesFound.toString())
+            DiagnosticStatPill(label = "Visual", value = diagnostics.visualBoxesFound.toString())
             DiagnosticStatPill(label = "Grid/List", value = gridListLabel)
             DiagnosticStatPill(label = "Skipped", value = totalSkipped.toString())
+            if (diagnostics.lastScrollShiftPx > 0) {
+                DiagnosticStatPill(label = "Shift", value = "${diagnostics.lastScrollShiftPx}px")
+            }
+            if (diagnostics.scrollMethod.isNotBlank()) {
+                DiagnosticStatPill(label = "Scroll", value = diagnostics.scrollMethod)
+            }
             DiagnosticStatPill(
                 label = "Strategy",
                 value = diagnostics.usedStrategy.ifBlank { "—" }

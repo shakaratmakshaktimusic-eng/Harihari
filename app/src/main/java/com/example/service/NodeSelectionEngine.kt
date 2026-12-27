@@ -7,10 +7,19 @@ import com.example.model.PlatformProfile
 import com.example.model.ScanDiagnostics
 import com.example.model.SelectionMode
 import com.example.model.TapAnchor
+import java.util.IdentityHashMap
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+data class ScrollAnchor(
+    val key: String,
+    val centerY: Int,
+    val centerX: Int,
+    val width: Int,
+    val height: Int
+)
 
 data class SelectionCandidate(
     val x: Float,
@@ -33,16 +42,32 @@ data class DiscoveryResult(
     val scrollBounds: Rect? = null,
     val workBounds: Rect? = null,
     val detectedCount: Int = candidates.size,
-    val diagnostics: ScanDiagnostics = ScanDiagnostics()
+    val diagnostics: ScanDiagnostics = ScanDiagnostics(),
+    val tileHints: List<Rect> = emptyList(),
+    val scrollAnchors: List<ScrollAnchor> = emptyList()
 )
 
 object NodeSelectionEngine {
 
-    private data class NodeEntry(
+    private class NodeEntry(
         val node: AccessibilityNodeInfo,
         val rect: Rect,
         val parent: NodeEntry?,
-        val depth: Int
+        val depth: Int,
+        val visible: Boolean = true
+    )
+
+    private data class GridDiscoveryResult(
+        val candidates: List<SelectionCandidate>,
+        val detectedColumns: Int,
+        val tileHints: List<Rect>,
+        val clusterEntries: List<NodeEntry>
+    )
+
+    private data class ListDiscoveryResult(
+        val candidates: List<SelectionCandidate>,
+        val tileHints: List<Rect>,
+        val clusterEntries: List<NodeEntry>
     )
 
     private val EXCLUDED_TEXT_PREFIXES = listOf(
@@ -132,7 +157,6 @@ object NodeSelectionEngine {
         "navbar",
         "tab_layout",
         "tablayout",
-        "fab",
         "floating_action",
         "search_bar",
         "search_plate",
@@ -155,6 +179,12 @@ object NodeSelectionEngine {
         "btn_sort",
         "select_all",
         "nav_back"
+    )
+
+    private val EXCLUDED_EXACT_VIEW_IDS = setOf(
+        "fab",
+        "fab_button",
+        "floating_action_button"
     )
 
     private val CUSTOM_BOX_ID_TOKENS = listOf(
@@ -236,10 +266,8 @@ object NodeSelectionEngine {
         "back",
         "navigate up",
         "settings",
-        "camera",
         "microphone",
         "mic",
-        "play",
         "pause",
         "mute",
         "unmute",
@@ -251,9 +279,7 @@ object NodeSelectionEngine {
         "edit",
         "add",
         "create",
-        "new ",
-        "refresh",
-        "star"
+        "refresh"
     )
 
     private val STRICT_CONFIRM_DIALOG_PHRASES = listOf(
@@ -344,30 +370,36 @@ object NodeSelectionEngine {
 
         var skippedExcluded = 0
         var skippedTargetState = 0
+        val explicitBoxAnchorEntries = mutableListOf<NodeEntry>()
+        val childrenByParent = buildChildrenMap(entries)
 
         val nativeCheckboxes = findNativeCheckableCandidates(
             entries = entries,
             workBounds = workBounds,
             overlayRect = overlayRect,
+            screenWidth = screenWidth,
             screenHeight = screenHeight,
             density = density,
             selectionMode = selectionMode,
             skipAlreadyInTarget = skipAlreadySelected,
             onExcluded = { skippedExcluded++ },
-            onSkippedState = { skippedTargetState++ }
+            onSkippedState = { skippedTargetState++ },
+            onAnchorEntry = { explicitBoxAnchorEntries.add(it) }
         )
 
         val customBoxes = findCustomBoxCandidates(
             entries = entries,
             workBounds = workBounds,
             overlayRect = overlayRect,
+            screenWidth = screenWidth,
             screenHeight = screenHeight,
             density = density,
             selectionMode = selectionMode,
             skipAlreadyInTarget = skipAlreadySelected,
             existingBoxes = nativeCheckboxes,
             onExcluded = { skippedExcluded++ },
-            onSkippedState = { skippedTargetState++ }
+            onSkippedState = { skippedTargetState++ },
+            onAnchorEntry = { explicitBoxAnchorEntries.add(it) }
         )
 
         val allExplicitBoxes = nativeCheckboxes + customBoxes
@@ -375,6 +407,10 @@ object NodeSelectionEngine {
         // Compute grid and list candidates only when needed or for diagnostics
         var gridCandidates: List<SelectionCandidate> = emptyList()
         var listCandidates: List<SelectionCandidate> = emptyList()
+        var gridTileHints: List<Rect> = emptyList()
+        var listTileHints: List<Rect> = emptyList()
+        var gridClusterEntries: List<NodeEntry> = emptyList()
+        var listClusterEntries: List<NodeEntry> = emptyList()
         var detectedColumns = if (profile.columns > 0) profile.columns else 0
         var usedStrategyLabel = profile.strategy.label
 
@@ -386,10 +422,13 @@ object NodeSelectionEngine {
             DetectionStrategy.GRID_TILES -> {
                 val gridResult = findGridCandidates(
                     entries = entries,
+                    childrenByParent = childrenByParent,
+                    primaryScroller = primaryScroller,
                     workBounds = workBounds,
                     requestedColumns = profile.columns,
                     anchor = profile.tapAnchor,
                     overlayRect = overlayRect,
+                    screenWidth = screenWidth,
                     screenHeight = screenHeight,
                     density = density,
                     selectionMode = selectionMode,
@@ -398,17 +437,22 @@ object NodeSelectionEngine {
                     onExcluded = { skippedExcluded++ },
                     onSkippedState = { skippedTargetState++ }
                 )
-                gridCandidates = gridResult.first
-                detectedColumns = gridResult.second
+                gridCandidates = gridResult.candidates
+                detectedColumns = gridResult.detectedColumns
+                gridTileHints = gridResult.tileHints
+                gridClusterEntries = gridResult.clusterEntries
                 usedStrategyLabel = if (detectedColumns > 0) "Grid ($detectedColumns-Col)" else "Grid"
             }
 
             DetectionStrategy.LIST_ROWS -> {
-                listCandidates = findListRowCandidates(
+                val listResult = findListRowCandidates(
                     entries = entries,
+                    childrenByParent = childrenByParent,
+                    primaryScroller = primaryScroller,
                     workBounds = workBounds,
                     anchor = profile.tapAnchor,
                     overlayRect = overlayRect,
+                    screenWidth = screenWidth,
                     screenHeight = screenHeight,
                     density = density,
                     selectionMode = selectionMode,
@@ -417,6 +461,9 @@ object NodeSelectionEngine {
                     onExcluded = { skippedExcluded++ },
                     onSkippedState = { skippedTargetState++ }
                 )
+                listCandidates = listResult.candidates
+                listTileHints = listResult.tileHints
+                listClusterEntries = listResult.clusterEntries
                 detectedColumns = 1
                 usedStrategyLabel = "List Rows"
             }
@@ -431,10 +478,13 @@ object NodeSelectionEngine {
                 } else {
                     val gridResult = findGridCandidates(
                         entries = entries,
+                        childrenByParent = childrenByParent,
+                        primaryScroller = primaryScroller,
                         workBounds = workBounds,
                         requestedColumns = profile.columns,
                         anchor = profile.tapAnchor,
                         overlayRect = overlayRect,
+                        screenWidth = screenWidth,
                         screenHeight = screenHeight,
                         density = density,
                         selectionMode = selectionMode,
@@ -443,17 +493,22 @@ object NodeSelectionEngine {
                         onExcluded = { skippedExcluded++ },
                         onSkippedState = { skippedTargetState++ }
                     )
-                    gridCandidates = gridResult.first
-                    detectedColumns = gridResult.second
+                    gridCandidates = gridResult.candidates
+                    detectedColumns = gridResult.detectedColumns
+                    gridTileHints = gridResult.tileHints
+                    gridClusterEntries = gridResult.clusterEntries
 
                     if (gridCandidates.size >= 2) {
                         usedStrategyLabel = "Auto Grid ($detectedColumns-Col)"
                     } else {
-                        listCandidates = findListRowCandidates(
+                        val listResult = findListRowCandidates(
                             entries = entries,
+                            childrenByParent = childrenByParent,
+                            primaryScroller = primaryScroller,
                             workBounds = workBounds,
                             anchor = profile.tapAnchor,
                             overlayRect = overlayRect,
+                            screenWidth = screenWidth,
                             screenHeight = screenHeight,
                             density = density,
                             selectionMode = selectionMode,
@@ -462,6 +517,9 @@ object NodeSelectionEngine {
                             onExcluded = { skippedExcluded++ },
                             onSkippedState = { skippedTargetState++ }
                         )
+                        listCandidates = listResult.candidates
+                        listTileHints = listResult.tileHints
+                        listClusterEntries = listResult.clusterEntries
                         if (listCandidates.size >= 2) {
                             detectedColumns = 1
                             usedStrategyLabel = "Auto List"
@@ -511,6 +569,25 @@ object NodeSelectionEngine {
         val deduped = deduplicateCandidates(chosenRaw, density)
         val sorted = sortReadingOrder(deduped, density)
 
+        val tileHints = when {
+            gridTileHints.size >= 2 -> gridTileHints
+            listTileHints.size >= 2 -> listTileHints
+            gridTileHints.isNotEmpty() -> gridTileHints
+            else -> listTileHints
+        }
+
+        val anchorEntries = when {
+            gridClusterEntries.size >= 2 -> gridClusterEntries
+            listClusterEntries.size >= 2 -> listClusterEntries
+            explicitBoxAnchorEntries.isNotEmpty() -> explicitBoxAnchorEntries
+            else -> gridClusterEntries.ifEmpty { listClusterEntries }
+        }
+        val scrollAnchors = extractScrollAnchors(
+            itemEntries = anchorEntries,
+            extraEntries = explicitBoxAnchorEntries,
+            workBounds = workBounds
+        )
+
         // Smart modal dialog check: NEVER block a normal screen that already exposes selectable items
         // inside a real scrollable list/grid, or a screen that merely has "Sort by" / "Filter by" chips!
         val blockingReason = if (pauseOnModalDialog) {
@@ -542,7 +619,9 @@ object NodeSelectionEngine {
                     detectedColumns = detectedColumns,
                     usedStrategy = "Popup Guard",
                     summary = blockingReason
-                )
+                ),
+                tileHints = emptyList(),
+                scrollAnchors = emptyList()
             )
         }
 
@@ -575,7 +654,9 @@ object NodeSelectionEngine {
                 detectedColumns = detectedColumns,
                 usedStrategy = usedStrategyLabel,
                 summary = summary
-            )
+            ),
+            tileHints = tileHints,
+            scrollAnchors = scrollAnchors
         )
     }
 
@@ -614,6 +695,73 @@ object NodeSelectionEngine {
     }
 
     /**
+     * Measures exact vertical scroll shift in pixels between two viewport snapshots
+     * using anchors that have unique non-empty keys in both snapshots.
+     * Prefers the median of positive matching deltas agreeing within 25px when >= 2 match.
+     */
+    fun measureAnchorScrollDelta(
+        prevAnchors: List<ScrollAnchor>,
+        currAnchors: List<ScrollAnchor>,
+        maxReasonableShiftPx: Int
+    ): Int? {
+        if (prevAnchors.isEmpty() || currAnchors.isEmpty() || maxReasonableShiftPx <= 0) {
+            return null
+        }
+
+        val prevCounts = prevAnchors.groupingBy { it.key }.eachCount()
+        val currCounts = currAnchors.groupingBy { it.key }.eachCount()
+
+        val prevByKey = prevAnchors
+            .filter { it.key.isNotEmpty() && prevCounts[it.key] == 1 }
+            .associateBy { it.key }
+
+        val deltas = mutableListOf<Int>()
+        for (curr in currAnchors) {
+            if (curr.key.isEmpty() || currCounts[curr.key] != 1) continue
+            val prev = prevByKey[curr.key] ?: continue
+            if (prev.width > 0 && curr.width > 0 &&
+                abs(prev.width - curr.width) > max(12, (prev.width * 0.2f).roundToInt())
+            ) {
+                continue
+            }
+            val delta = prev.centerY - curr.centerY
+            if (delta in 1..maxReasonableShiftPx) {
+                deltas.add(delta)
+            }
+        }
+
+        if (deltas.isEmpty()) return null
+        if (deltas.size == 1) return deltas[0]
+
+        val sorted = deltas.sorted()
+        var bestStart = 0
+        var bestEnd = 0
+        var left = 0
+        for (right in sorted.indices) {
+            while (sorted[right] - sorted[left] > 25) {
+                left++
+            }
+            if ((right - left) > (bestEnd - bestStart)) {
+                bestStart = left
+                bestEnd = right
+            }
+        }
+
+        val agreedCount = bestEnd - bestStart + 1
+        val target = if (agreedCount >= 2) {
+            sorted.subList(bestStart, bestEnd + 1)
+        } else {
+            sorted
+        }
+        val mid = target.size / 2
+        return if (target.size % 2 == 1) {
+            target[mid]
+        } else {
+            ((target[mid - 1] + target[mid]) / 2.0).roundToInt()
+        }
+    }
+
+    /**
      * Strict, low-false-positive modal confirmation dialog detector.
      * Will NEVER trigger on normal list/grid screens containing "Sort by", "Filter by",
      * or a multi-select toolbar showing "Cancel" alongside a bottom "Remove"/"Delete" button.
@@ -638,6 +786,7 @@ object NodeSelectionEngine {
         val midBottom = (screenHeight * 0.86f).roundToInt()
 
         for (entry in entries) {
+            if (!entry.visible) continue
             val node = entry.node
             val rect = entry.rect
             val txt = buildNodeText(node)
@@ -691,25 +840,43 @@ object NodeSelectionEngine {
         ownPackageName: String?
     ) {
         if (out.size >= maxNodes || depth > maxDepth) return
-        val visible = runCatching { node.isVisibleToUser }.getOrDefault(false)
-        if (!visible) return
 
         if (ownPackageName != null) {
             val nodePkg = runCatching { node.packageName?.toString() }.getOrNull()
             if (nodePkg == ownPackageName) return
         }
 
+        val visible = runCatching { node.isVisibleToUser }.getOrDefault(false)
         val rect = Rect()
         runCatching { node.getBoundsInScreen(rect) }
-        val entry = NodeEntry(node = node, rect = rect, parent = parent, depth = depth)
+        val count = runCatching { node.childCount }.getOrDefault(0)
+
+        // Some Android/OEM frameworks (MIUI, Samsung, Compose) mark intermediate wrappers
+        // isVisibleToUser = false while their children are actually visible on screen.
+        if (!visible && (rect.isEmpty || count == 0)) return
+
+        val entry = NodeEntry(node = node, rect = rect, parent = parent, depth = depth, visible = visible)
         out.add(entry)
 
-        val count = runCatching { node.childCount }.getOrDefault(0)
         for (i in 0 until count) {
             if (out.size >= maxNodes) break
             val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
             collectNodeEntries(child, entry, depth + 1, out, maxNodes, maxDepth, ownPackageName)
         }
+    }
+
+    private fun buildChildrenMap(entries: List<NodeEntry>): IdentityHashMap<NodeEntry, MutableList<NodeEntry>> {
+        val map = IdentityHashMap<NodeEntry, MutableList<NodeEntry>>()
+        for (entry in entries) {
+            val parent = entry.parent ?: continue
+            var list = map[parent]
+            if (list == null) {
+                list = mutableListOf()
+                map[parent] = list
+            }
+            list.add(entry)
+        }
+        return map
     }
 
     private fun findPrimaryScrollableContainer(
@@ -750,11 +917,12 @@ object NodeSelectionEngine {
         val maxTopBarBottom = (screenHeight * 0.14f).roundToInt()
         var bestBottom: Int? = null
         for (entry in entries) {
+            if (!entry.visible) continue
             val r = entry.rect
             if (r.top > (screenHeight * 0.08f) || r.bottom > maxTopBarBottom || r.height() < (32f * density)) continue
             if (r.width() < screenWidth * 0.7f) continue
             val cls = entry.node.className?.toString()?.lowercase().orEmpty()
-            val viewId = entry.node.viewIdResourceName?.lowercase().orEmpty()
+            val viewId = extractViewIdEntryName(entry.node.viewIdResourceName)
             if (cls.endsWith("toolbar") ||
                 cls.contains("actionbar") ||
                 viewId.contains("toolbar") ||
@@ -776,10 +944,11 @@ object NodeSelectionEngine {
         val bottomThreshold = (screenHeight * 0.80f).roundToInt()
         var minTop: Int? = null
         for (entry in entries) {
+            if (!entry.visible) continue
             val r = entry.rect
             if (r.top < bottomThreshold || r.height() <= 0 || r.height() > (120f * density)) continue
             val cls = entry.node.className?.toString()?.lowercase().orEmpty()
-            val viewId = entry.node.viewIdResourceName?.lowercase().orEmpty()
+            val viewId = extractViewIdEntryName(entry.node.viewIdResourceName)
             if (r.width() >= screenWidth * 0.65f &&
                 (cls.contains("bottomnavigation") ||
                     cls.contains("navigationbar") ||
@@ -812,12 +981,14 @@ object NodeSelectionEngine {
         entries: List<NodeEntry>,
         workBounds: Rect,
         overlayRect: Rect?,
+        screenWidth: Int,
         screenHeight: Int,
         density: Float,
         selectionMode: SelectionMode,
         skipAlreadyInTarget: Boolean,
         onExcluded: () -> Unit,
-        onSkippedState: () -> Unit
+        onSkippedState: () -> Unit,
+        onAnchorEntry: (NodeEntry) -> Unit = {}
     ): List<SelectionCandidate> {
         val minBoxPx = (12f * density).roundToInt().coerceAtLeast(16)
         val maxBoxPx = (78f * density).roundToInt()
@@ -825,6 +996,7 @@ object NodeSelectionEngine {
 
         val result = mutableListOf<SelectionCandidate>()
         for (entry in entries) {
+            if (!entry.visible) continue
             val node = entry.node
             if (!isNativeCheckableNode(node)) continue
 
@@ -837,10 +1009,12 @@ object NodeSelectionEngine {
             }
             if (!validSize) continue
             if (!isRectCenterInsideWorkArea(rect, workBounds)) continue
-            if (isEntryInExcludedChrome(entry, screenHeight, density)) {
+            if (isEntryInExcludedChrome(entry, screenWidth, screenHeight, density)) {
                 onExcluded()
                 continue
             }
+
+            onAnchorEntry(entry)
 
             val selected = isNodeOrDescendantSelected(node, depth = 1)
             if (skipAlreadyInTarget && !matchesSelectionMode(selected, selectionMode)) {
@@ -859,7 +1033,11 @@ object NodeSelectionEngine {
 
             if (isInsideOverlay(tapX, tapY, overlayRect)) continue
 
-            val clickTarget = if (node.isClickable) node else findClickableAncestor(entry, maxLevels = 2, maxAreaRatio = 12f) ?: node
+            val clickTarget = if (node.isClickable || hasActionClickOrLongClick(node)) {
+                node
+            } else {
+                findClickableAncestor(entry, maxLevels = 2, maxAreaRatio = 12f) ?: node
+            }
             result.add(
                 SelectionCandidate(
                     x = tapX,
@@ -883,26 +1061,29 @@ object NodeSelectionEngine {
         entries: List<NodeEntry>,
         workBounds: Rect,
         overlayRect: Rect?,
+        screenWidth: Int,
         screenHeight: Int,
         density: Float,
         selectionMode: SelectionMode,
         skipAlreadyInTarget: Boolean,
         existingBoxes: List<SelectionCandidate>,
         onExcluded: () -> Unit,
-        onSkippedState: () -> Unit
+        onSkippedState: () -> Unit,
+        onAnchorEntry: (NodeEntry) -> Unit = {}
     ): List<SelectionCandidate> {
         val minBoxPx = (14f * density).roundToInt().coerceAtLeast(18)
         val maxBoxPx = (68f * density).roundToInt()
 
         val result = mutableListOf<SelectionCandidate>()
         for (entry in entries) {
+            if (!entry.visible) continue
             val node = entry.node
             val rect = entry.rect
             if (rect.width() !in minBoxPx..maxBoxPx || rect.height() !in minBoxPx..maxBoxPx) continue
             val aspect = rect.width().toFloat() / rect.height().coerceAtLeast(1).toFloat()
             if (aspect !in 0.58f..1.72f) continue
             if (!isRectCenterInsideWorkArea(rect, workBounds)) continue
-            if (isEntryInExcludedChrome(entry, screenHeight, density)) {
+            if (isEntryInExcludedChrome(entry, screenWidth, screenHeight, density)) {
                 onExcluded()
                 continue
             }
@@ -920,13 +1101,19 @@ object NodeSelectionEngine {
             }
             if (overlapsNative) continue
 
+            onAnchorEntry(entry)
+
             val selected = isNodeOrDescendantSelected(node, depth = 1)
             if (skipAlreadyInTarget && !matchesSelectionMode(selected, selectionMode)) {
                 onSkippedState()
                 continue
             }
 
-            val clickTarget = if (node.isClickable) node else findClickableAncestor(entry, maxLevels = 2, maxAreaRatio = 10f) ?: node
+            val clickTarget = if (node.isClickable || hasActionClickOrLongClick(node)) {
+                node
+            } else {
+                findClickableAncestor(entry, maxLevels = 2, maxAreaRatio = 10f) ?: node
+            }
             result.add(
                 SelectionCandidate(
                     x = tx,
@@ -949,7 +1136,7 @@ object NodeSelectionEngine {
     private fun scoreCustomSelectionBox(node: AccessibilityNodeInfo): Float {
         if (isExcludedWidgetClass(node)) return 0f
 
-        val viewId = node.viewIdResourceName?.lowercase().orEmpty()
+        val viewIdEntry = extractViewIdEntryName(node.viewIdResourceName)
         val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
         val stateDesc = node.stateDescription?.toString()?.trim()?.lowercase().orEmpty()
         val combinedDesc = "$desc $stateDesc".trim()
@@ -959,7 +1146,7 @@ object NodeSelectionEngine {
         }
 
         var score = 0f
-        if (viewId.isNotEmpty() && CUSTOM_BOX_ID_TOKENS.any { viewId.contains(it) }) {
+        if (viewIdEntry.isNotEmpty() && CUSTOM_BOX_ID_TOKENS.any { viewIdEntry.contains(it) }) {
             score += 0.85f
         }
         if (combinedDesc.isNotEmpty() && CUSTOM_BOX_TEXT_TOKENS.any { combinedDesc.contains(it) }) {
@@ -968,7 +1155,7 @@ object NodeSelectionEngine {
         if (node.isSelected || node.isChecked) {
             score += 0.72f
         }
-        if (desc == "select" && node.isClickable) {
+        if (desc == "select" && (node.isClickable || hasActionClickOrLongClick(node))) {
             score += 0.55f
         }
         return score.coerceAtMost(1f)
@@ -976,10 +1163,13 @@ object NodeSelectionEngine {
 
     private fun findGridCandidates(
         entries: List<NodeEntry>,
+        childrenByParent: IdentityHashMap<NodeEntry, MutableList<NodeEntry>>,
+        primaryScroller: NodeEntry?,
         workBounds: Rect,
         requestedColumns: Int,
         anchor: TapAnchor,
         overlayRect: Rect?,
+        screenWidth: Int,
         screenHeight: Int,
         density: Float,
         selectionMode: SelectionMode,
@@ -987,7 +1177,7 @@ object NodeSelectionEngine {
         strictBoxOnly: Boolean,
         onExcluded: () -> Unit,
         onSkippedState: () -> Unit
-    ): Pair<List<SelectionCandidate>, Int> {
+    ): GridDiscoveryResult {
         val minTileW = max((56f * density).roundToInt(), (workBounds.width() * 0.16f).roundToInt())
         val maxTileW = (workBounds.width() * 0.55f).roundToInt()
         val minTileH = (56f * density).roundToInt()
@@ -995,8 +1185,9 @@ object NodeSelectionEngine {
 
         val prelim = mutableListOf<NodeEntry>()
         for (entry in entries) {
+            if (!entry.visible) continue
             val node = entry.node
-            if (!node.isClickable && !node.isCheckable && !node.isLongClickable) continue
+            if (!isInteractableNode(node)) continue
             if (isExcludedWidgetClass(node)) continue
             val r = entry.rect
             if (!isRectCenterInsideWorkArea(r, workBounds)) continue
@@ -1007,7 +1198,7 @@ object NodeSelectionEngine {
             val aspect = r.width().toFloat() / r.height().coerceAtLeast(1).toFloat()
             if (aspect > 1.85f || aspect < 0.35f) continue
 
-            if (isEntryInExcludedChrome(entry, screenHeight, density)) {
+            if (isEntryInExcludedChrome(entry, screenWidth, screenHeight, density)) {
                 onExcluded()
                 continue
             }
@@ -1017,7 +1208,7 @@ object NodeSelectionEngine {
         // Remove ancestor/descendant duplicates by preferring the tighter tile container
         val leafPrelim = filterToMostSpecificTiles(prelim)
 
-        val cluster = if (requestedColumns in 2..5) {
+        val interactableCluster = if (requestedColumns in 2..5) {
             val expectedW = workBounds.width().toFloat() / requestedColumns.toFloat()
             val constrained = leafPrelim.filter {
                 it.rect.width() in (expectedW * 0.58f).roundToInt()..(expectedW * 1.32f).roundToInt()
@@ -1027,15 +1218,49 @@ object NodeSelectionEngine {
             pickDominantUniformCluster(leafPrelim)
         }
 
-        if (cluster.size < 2) return emptyList<SelectionCandidate>() to 0
+        val interactableCols = if (interactableCluster.size >= 2) {
+            estimateColumnCount(interactableCluster, workBounds, density)
+        } else {
+            0
+        }
+        val interactableValid = interactableCluster.size >= 2 &&
+            (interactableCols >= 2 || requestedColumns in 2..5)
 
-        val detectedCols = estimateColumnCount(cluster, workBounds, density)
-        // Reject single-column stacks in grid detector (those belong to LIST_ROWS)
-        if (detectedCols < 2 && requestedColumns !in 2..5) {
-            return emptyList<SelectionCandidate>() to 0
+        // Structural uniform container fallback: handles Gallery RecyclerViews/GridViews/Compose grids
+        // whose photo tiles expose isClickable = false (e.g., OnItemTouchListener).
+        var cluster = if (interactableValid) interactableCluster else emptyList()
+        var detectedCols = if (interactableValid) interactableCols else 0
+        var usedStructuralFallback = false
+
+        if (!interactableValid || interactableCluster.size < 4) {
+            val structural = findStructuralGridCluster(
+                entries = entries,
+                childrenByParent = childrenByParent,
+                primaryScroller = primaryScroller,
+                workBounds = workBounds,
+                requestedColumns = requestedColumns,
+                minTileW = minTileW,
+                maxTileW = maxTileW,
+                minTileH = minTileH,
+                maxTileH = maxTileH,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                density = density
+            )
+            if (structural != null && (!interactableValid || structural.first.size > interactableCluster.size)) {
+                cluster = structural.first
+                detectedCols = structural.second
+                usedStructuralFallback = true
+            }
+        }
+
+        if (cluster.size < 2) {
+            return GridDiscoveryResult(emptyList(), 0, emptyList(), emptyList())
         }
 
         val finalCols = if (detectedCols >= 2) detectedCols else requestedColumns.coerceIn(2, 5)
+        // Expose ALL detected uniform tile rects (including already checked ones) for VisualBoxDetector
+        val allTileHints = cluster.map { Rect(it.rect) }
         val result = mutableListOf<SelectionCandidate>()
 
         for (entry in cluster) {
@@ -1082,23 +1307,88 @@ object NodeSelectionEngine {
                     bounds = Rect(entry.rect),
                     boxBounds = visualBox,
                     signature = buildNodeSignature(node, entry.rect),
-                    node = nestedBox?.first?.takeIf { it.isClickable } ?: node,
+                    node = nestedBox?.first?.takeIf { it.isClickable || hasActionClickOrLongClick(it) } ?: node,
                     stateNode = stateNode,
                     isCheckableNode = nestedBox?.first?.let { isNativeCheckableNode(it) } ?: isNativeCheckableNode(node),
-                    confidence = if (nestedBox != null) 0.96f else 0.78f,
+                    confidence = when {
+                        nestedBox != null -> 0.96f
+                        usedStructuralFallback -> 0.70f
+                        else -> 0.78f
+                    },
                     sourceLabel = if (nestedBox != null) "Grid Box" else "Grid (${finalCols}-col)",
                     alreadySelected = selected
                 )
             )
         }
-        return result to finalCols
+        return GridDiscoveryResult(result, finalCols, allTileHints, cluster)
+    }
+
+    private fun findStructuralGridCluster(
+        entries: List<NodeEntry>,
+        childrenByParent: IdentityHashMap<NodeEntry, MutableList<NodeEntry>>,
+        primaryScroller: NodeEntry?,
+        workBounds: Rect,
+        requestedColumns: Int,
+        minTileW: Int,
+        maxTileW: Int,
+        minTileH: Int,
+        maxTileH: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        density: Float
+    ): Pair<List<NodeEntry>, Int>? {
+        var bestCluster: List<NodeEntry> = emptyList()
+        var bestCols = 0
+
+        for (container in entries) {
+            if (!isListOrGridContainer(container, primaryScroller)) continue
+            val directChildren = childrenByParent[container] ?: continue
+            if (directChildren.size < 4) continue
+
+            val eligible = directChildren.filter { child ->
+                if (!child.visible) return@filter false
+                if (isExcludedWidgetClass(child.node)) return@filter false
+                val r = child.rect
+                if (r.isEmpty || !isRectCenterInsideWorkArea(r, workBounds)) return@filter false
+                if (r.width() !in minTileW..maxTileW || r.height() !in minTileH..maxTileH) return@filter false
+                val aspect = r.width().toFloat() / r.height().coerceAtLeast(1).toFloat()
+                if (aspect > 1.85f || aspect < 0.35f) return@filter false
+                !isEntryInExcludedChrome(child, screenWidth, screenHeight, density)
+            }
+            if (eligible.size < 4) continue
+
+            val filtered = if (requestedColumns in 2..5) {
+                val expectedW = workBounds.width().toFloat() / requestedColumns.toFloat()
+                eligible.filter {
+                    it.rect.width() in (expectedW * 0.58f).roundToInt()..(expectedW * 1.32f).roundToInt()
+                }.ifEmpty { eligible }
+            } else {
+                eligible
+            }
+
+            val cluster = pickDominantUniformCluster(filtered, tolerance = 0.22f)
+            if (cluster.size < 4) continue
+
+            val cols = estimateColumnCount(cluster, workBounds, density)
+            if (cols !in 2..5) continue
+
+            if (cluster.size > bestCluster.size) {
+                bestCluster = cluster
+                bestCols = cols
+            }
+        }
+
+        return if (bestCluster.size >= 4) bestCluster to bestCols else null
     }
 
     private fun findListRowCandidates(
         entries: List<NodeEntry>,
+        childrenByParent: IdentityHashMap<NodeEntry, MutableList<NodeEntry>>,
+        primaryScroller: NodeEntry?,
         workBounds: Rect,
         anchor: TapAnchor,
         overlayRect: Rect?,
+        screenWidth: Int,
         screenHeight: Int,
         density: Float,
         selectionMode: SelectionMode,
@@ -1106,21 +1396,22 @@ object NodeSelectionEngine {
         strictBoxOnly: Boolean,
         onExcluded: () -> Unit,
         onSkippedState: () -> Unit
-    ): List<SelectionCandidate> {
+    ): ListDiscoveryResult {
         val minW = (workBounds.width() * 0.58f).roundToInt()
         val minRowH = (40f * density).roundToInt()
         val maxRowH = (220f * density).roundToInt()
 
         val prelim = mutableListOf<NodeEntry>()
         for (entry in entries) {
+            if (!entry.visible) continue
             val node = entry.node
-            if (!node.isClickable && !node.isCheckable && !node.isLongClickable) continue
+            if (!isInteractableNode(node)) continue
             if (isExcludedWidgetClass(node)) continue
             val r = entry.rect
             if (!isRectCenterInsideWorkArea(r, workBounds)) continue
             if (r.width() < minW) continue
             if (r.height() !in minRowH..maxRowH) continue
-            if (isEntryInExcludedChrome(entry, screenHeight, density)) {
+            if (isEntryInExcludedChrome(entry, screenWidth, screenHeight, density)) {
                 onExcluded()
                 continue
             }
@@ -1128,10 +1419,36 @@ object NodeSelectionEngine {
         }
 
         val specific = filterToMostSpecificTiles(prelim)
-        val cluster = pickDominantUniformCluster(specific)
-        if (cluster.isEmpty()) return emptyList()
+        var cluster = pickDominantUniformCluster(specific)
+        var usedStructuralFallback = false
 
+        if (cluster.size < 4) {
+            val structural = findStructuralListCluster(
+                entries = entries,
+                childrenByParent = childrenByParent,
+                primaryScroller = primaryScroller,
+                workBounds = workBounds,
+                minW = minW,
+                minRowH = minRowH,
+                maxRowH = maxRowH,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                density = density
+            )
+            if (structural != null && structural.size > cluster.size) {
+                cluster = structural
+                usedStructuralFallback = true
+            }
+        }
+
+        if (cluster.isEmpty()) {
+            return ListDiscoveryResult(emptyList(), emptyList(), emptyList())
+        }
+
+        // Expose ALL detected uniform row rects (including already checked ones) for VisualBoxDetector
+        val allRowHints = cluster.map { Rect(it.rect) }
         val result = mutableListOf<SelectionCandidate>()
+
         for (entry in cluster) {
             val node = entry.node
             val nestedBox = findNestedSelectionBox(node, maxDepth = 6, density = density)
@@ -1176,16 +1493,121 @@ object NodeSelectionEngine {
                     bounds = Rect(entry.rect),
                     boxBounds = visualBox,
                     signature = buildNodeSignature(node, entry.rect),
-                    node = nestedBox?.first?.takeIf { it.isClickable } ?: node,
+                    node = nestedBox?.first?.takeIf { it.isClickable || hasActionClickOrLongClick(it) } ?: node,
                     stateNode = stateNode,
                     isCheckableNode = nestedBox?.first?.let { isNativeCheckableNode(it) } ?: isNativeCheckableNode(node),
-                    confidence = if (nestedBox != null) 0.95f else 0.72f,
+                    confidence = when {
+                        nestedBox != null -> 0.95f
+                        usedStructuralFallback -> 0.65f
+                        else -> 0.72f
+                    },
                     sourceLabel = if (nestedBox != null) "List Box" else "List Row",
                     alreadySelected = selected
                 )
             )
         }
-        return result
+        return ListDiscoveryResult(result, allRowHints, cluster)
+    }
+
+    private fun findStructuralListCluster(
+        entries: List<NodeEntry>,
+        childrenByParent: IdentityHashMap<NodeEntry, MutableList<NodeEntry>>,
+        primaryScroller: NodeEntry?,
+        workBounds: Rect,
+        minW: Int,
+        minRowH: Int,
+        maxRowH: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        density: Float
+    ): List<NodeEntry>? {
+        var bestCluster: List<NodeEntry> = emptyList()
+
+        for (container in entries) {
+            if (!isListOrGridContainer(container, primaryScroller)) continue
+            val directChildren = childrenByParent[container] ?: continue
+            if (directChildren.size < 4) continue
+
+            val eligible = directChildren.filter { child ->
+                if (!child.visible) return@filter false
+                if (isExcludedWidgetClass(child.node)) return@filter false
+                val r = child.rect
+                if (r.isEmpty || !isRectCenterInsideWorkArea(r, workBounds)) return@filter false
+                if (r.width() < minW || r.height() !in minRowH..maxRowH) return@filter false
+                !isEntryInExcludedChrome(child, screenWidth, screenHeight, density)
+            }
+            if (eligible.size < 4) continue
+
+            val cluster = pickDominantUniformCluster(eligible, tolerance = 0.22f)
+            if (cluster.size >= 4 && cluster.size > bestCluster.size) {
+                bestCluster = cluster
+            }
+        }
+
+        return bestCluster.takeIf { it.size >= 4 }
+    }
+
+    private fun isListOrGridContainer(entry: NodeEntry, primaryScroller: NodeEntry?): Boolean {
+        if (primaryScroller != null && entry === primaryScroller) return true
+        val cls = entry.node.className?.toString()?.lowercase().orEmpty()
+        if (cls.contains("horizontalscrollview")) return false
+        return cls.contains("recyclerview") ||
+            cls.contains("gridview") ||
+            cls.contains("abslistview") ||
+            cls.contains("listview")
+    }
+
+    private fun extractScrollAnchors(
+        itemEntries: List<NodeEntry>,
+        extraEntries: List<NodeEntry>,
+        workBounds: Rect
+    ): List<ScrollAnchor> {
+        val raw = mutableListOf<Pair<NodeEntry, String>>()
+        val seenRects = HashSet<String>()
+
+        fun addCandidate(entry: NodeEntry) {
+            if (!entry.visible) return
+            val r = entry.rect
+            if (!isRectCenterInsideWorkArea(r, workBounds)) return
+            val rectKey = "${r.left},${r.top},${r.right},${r.bottom}"
+            if (!seenRects.add(rectKey)) return
+            val key = buildScrollAnchorKey(entry.node, r)
+            if (key.isNotEmpty()) {
+                raw.add(entry to key)
+            }
+        }
+
+        for (entry in itemEntries) addCandidate(entry)
+        for (entry in extraEntries) addCandidate(entry)
+
+        if (raw.isEmpty()) return emptyList()
+
+        val keyCounts = raw.groupingBy { it.second }.eachCount()
+        return raw.mapNotNull { (entry, key) ->
+            if (keyCounts[key] != 1) return@mapNotNull null
+            val r = entry.rect
+            ScrollAnchor(
+                key = key,
+                centerY = r.centerY(),
+                centerX = r.centerX(),
+                width = r.width(),
+                height = r.height()
+            )
+        }
+            .sortedWith(compareBy<ScrollAnchor> { it.centerY }.thenBy { it.centerX })
+            .take(60)
+    }
+
+    private fun buildScrollAnchorKey(node: AccessibilityNodeInfo, rect: Rect): String {
+        val desc = node.contentDescription?.toString()?.trim()?.lowercase()?.take(96).orEmpty()
+        if (desc.isNotEmpty()) return "d:$desc"
+        val text = node.text?.toString()?.trim()?.lowercase()?.take(96).orEmpty()
+        if (text.isNotEmpty()) return "t:$text"
+        val childText = collectShortText(node, maxDepth = 2).take(96)
+        if (childText.isNotEmpty()) return "c:$childText"
+        val viewId = node.viewIdResourceName?.trim()?.lowercase().orEmpty()
+        if (viewId.isNotEmpty()) return "id:$viewId|${rect.width()}x${rect.height()}"
+        return ""
     }
 
     private fun findNestedSelectionBox(
@@ -1202,13 +1624,14 @@ object NodeSelectionEngine {
         fun walk(node: AccessibilityNodeInfo, depth: Int): Pair<AccessibilityNodeInfo, Rect>? {
             if (depth > maxDepth) return null
             val visible = runCatching { node.isVisibleToUser }.getOrDefault(false)
-            if (!visible) return null
-
             val rect = Rect()
             runCatching { node.getBoundsInScreen(rect) }
+            val count = runCatching { node.childCount }.getOrDefault(0)
+            if (!visible && (rect.isEmpty || count == 0)) return null
+
             val fitsBox = rect.width() in minBoxPx..maxBoxPx && rect.height() in minBoxPx..maxBoxPx
 
-            if (depth > 0 && fitsBox) {
+            if (visible && depth > 0 && fitsBox) {
                 if (isNativeCheckableNode(node)) {
                     return node to Rect(rect)
                 }
@@ -1219,7 +1642,6 @@ object NodeSelectionEngine {
                 }
             }
 
-            val count = runCatching { node.childCount }.getOrDefault(0)
             for (i in 0 until min(count, 16)) {
                 val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
                 val hit = walk(child, depth + 1)
@@ -1241,7 +1663,7 @@ object NodeSelectionEngine {
         var level = 0
         while (cur != null && level < maxLevels) {
             val area = max(1L, cur.rect.width().toLong() * cur.rect.height().toLong())
-            if (cur.node.isClickable && area <= selfArea * maxAreaRatio) {
+            if ((cur.node.isClickable || hasActionClickOrLongClick(cur.node)) && area <= selfArea * maxAreaRatio) {
                 return cur.node
             }
             cur = cur.parent
@@ -1262,15 +1684,18 @@ object NodeSelectionEngine {
         }
     }
 
-    private fun pickDominantUniformCluster(items: List<NodeEntry>): List<NodeEntry> {
+    private fun pickDominantUniformCluster(
+        items: List<NodeEntry>,
+        tolerance: Float = 0.24f
+    ): List<NodeEntry> {
         if (items.size <= 1) return items
         var bestCluster = emptyList<NodeEntry>()
         for (ref in items) {
             val w = ref.rect.width().toFloat()
             val h = ref.rect.height().toFloat()
             val cluster = items.filter { other ->
-                abs(other.rect.width() - w) <= w * 0.24f &&
-                    abs(other.rect.height() - h) <= h * 0.24f
+                abs(other.rect.width() - w) <= w * tolerance &&
+                    abs(other.rect.height() - h) <= h * tolerance
             }
             if (cluster.size > bestCluster.size) {
                 bestCluster = cluster
@@ -1292,6 +1717,42 @@ object NodeSelectionEngine {
         val rowGroups = cluster.groupBy { (it.rect.centerY() / rowBand).roundToInt() }
         val maxInRow = rowGroups.values.maxOfOrNull { it.size } ?: 1
         return if (maxInRow >= 2) maxInRow.coerceIn(2, 5) else estimatedByWidth
+    }
+
+    private fun isInteractableNode(node: AccessibilityNodeInfo): Boolean {
+        return node.isClickable ||
+            node.isCheckable ||
+            node.isLongClickable ||
+            hasActionClickOrLongClick(node)
+    }
+
+    private fun hasActionClickOrLongClick(node: AccessibilityNodeInfo): Boolean {
+        val actions = runCatching { node.actionList }.getOrNull() ?: return false
+        return runCatching {
+            actions.any { action ->
+                val id = action.id
+                id == AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK.id ||
+                    id == AccessibilityNodeInfo.AccessibilityAction.ACTION_LONG_CLICK.id ||
+                    id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SELECT.id
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun extractViewIdEntryName(viewIdResourceName: String?): String {
+        if (viewIdResourceName.isNullOrEmpty()) return ""
+        val lower = viewIdResourceName.lowercase()
+        val slashIdx = lower.lastIndexOf('/')
+        return if (slashIdx >= 0 && slashIdx + 1 < lower.length) {
+            lower.substring(slashIdx + 1)
+        } else {
+            lower
+        }
+    }
+
+    private fun isExcludedViewId(viewIdEntry: String): Boolean {
+        if (viewIdEntry.isEmpty()) return false
+        if (EXCLUDED_EXACT_VIEW_IDS.contains(viewIdEntry)) return true
+        return EXCLUDED_VIEW_ID_TOKENS.any { viewIdEntry.contains(it) }
     }
 
     private fun isNativeCheckableNode(node: AccessibilityNodeInfo): Boolean {
@@ -1331,6 +1792,7 @@ object NodeSelectionEngine {
 
     private fun isEntryInExcludedChrome(
         entry: NodeEntry,
+        screenWidth: Int,
         screenHeight: Int,
         density: Float
     ): Boolean {
@@ -1341,23 +1803,30 @@ object NodeSelectionEngine {
         // Top system/app bar region
         if (rect.centerY() < (screenHeight * 0.085f)) return true
 
+        val screenArea = max(1L, screenWidth.toLong() * screenHeight.toLong())
+
         // Walk ancestors to see if inside a Toolbar / BottomNav / TabLayout / Horizontal filter bar
         var cur: NodeEntry? = entry
         var levels = 0
         while (cur != null && levels < 5) {
-            val viewId = cur.node.viewIdResourceName?.lowercase().orEmpty()
-            val cls = cur.node.className?.toString()?.lowercase().orEmpty()
-            if (EXCLUDED_VIEW_ID_TOKENS.any { viewId.contains(it) }) return true
-            if (cls.endsWith("toolbar") ||
-                cls.contains("bottomnavigation") ||
-                cls.contains("tablayout") ||
-                cls.contains("actionmenuview") ||
-                cls.contains("floatingactionbutton")
-            ) {
-                return true
-            }
-            if (cls.contains("horizontalscrollview") && cur.rect.height() < (100f * density)) {
-                return true
+            val curArea = max(0L, cur.rect.width().toLong() * cur.rect.height().toLong())
+            // Never exclude a container spanning > 38% of the screen (many apps wrap the whole
+            // selectable list/grid inside action_mode_container or toolbar_host).
+            if (curArea <= screenArea * 0.38f) {
+                val viewIdEntry = extractViewIdEntryName(cur.node.viewIdResourceName)
+                val cls = cur.node.className?.toString()?.lowercase().orEmpty()
+                if (isExcludedViewId(viewIdEntry)) return true
+                if (cls.endsWith("toolbar") ||
+                    cls.contains("bottomnavigation") ||
+                    cls.contains("tablayout") ||
+                    cls.contains("actionmenuview") ||
+                    cls.contains("floatingactionbutton")
+                ) {
+                    return true
+                }
+                if (cls.contains("horizontalscrollview") && cur.rect.height() < (100f * density)) {
+                    return true
+                }
             }
             cur = cur.parent
             levels++

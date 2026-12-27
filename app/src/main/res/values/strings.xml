@@ -31,6 +31,10 @@
     <string name="mode_auto_scroll_desc">Selects boxes and scrolls down automatically until your limit is reached.</string>
     <string name="mode_follow_scroll">As You Scroll</string>
     <string name="mode_follow_scroll_desc">You scroll at your own pace; TapSweep taps newly visible boxes.</string>
+    <string name="visual_scanner_title">Visual Box Scanner (Android 11+)</string>
+    <string name="visual_scanner_desc">Scans pixels for hollow checkboxes &amp; circles in Galleries and custom apps</string>
+    <string name="scroll_step_title">Scroll Step</string>
+    <string name="scroll_step_desc">Zero-fling drag prevents skipping rows while scrolling</string>
 
     <string name="unlimited_label">Unlimited</string>
 

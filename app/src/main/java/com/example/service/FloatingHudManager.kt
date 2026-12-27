@@ -28,12 +28,15 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+enum class PreviewSourceKind { ACCESSIBILITY, VISUAL, FALLBACK }
+
 data class PreviewTarget(
     val boxBounds: Rect,
     val tapX: Float,
     val tapY: Float,
     val index: Int,
-    val label: String
+    val label: String,
+    val sourceKind: PreviewSourceKind = PreviewSourceKind.ACCESSIBILITY
 )
 
 class FloatingHudManager(
@@ -179,7 +182,7 @@ class FloatingHudManager(
             val overlay = TargetPreviewOverlayView(
                 context = context,
                 targets = targets.take(40),
-                accentColor = if (isDeselectMode) Color.parseColor("#F59E0B") else Color.parseColor("#10B981"),
+                isDeselectMode = isDeselectMode,
                 density = density
             )
             val lp = WindowManager.LayoutParams(
@@ -549,19 +552,21 @@ class FloatingHudManager(
 private class TargetPreviewOverlayView(
     context: Context,
     private val targets: List<PreviewTarget>,
-    private val accentColor: Int,
+    private val isDeselectMode: Boolean,
     private val density: Float
 ) : View(context) {
 
+    private val emeraldColor = Color.parseColor("#10B981")
+    private val cyanColor = Color.parseColor("#06B6D4")
+    private val amberColor = Color.parseColor("#F59E0B")
+
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.argb(52, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
     }
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2.2f * density
-        color = accentColor
     }
 
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -571,7 +576,6 @@ private class TargetPreviewOverlayView(
 
     private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = accentColor
     }
 
     private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -588,6 +592,19 @@ private class TargetPreviewOverlayView(
         val dotRadius = 3.2f * density
 
         for (target in targets) {
+            val accent = if (isDeselectMode) {
+                amberColor
+            } else {
+                when (target.sourceKind) {
+                    PreviewSourceKind.ACCESSIBILITY -> emeraldColor
+                    PreviewSourceKind.VISUAL -> cyanColor
+                    PreviewSourceKind.FALLBACK -> amberColor
+                }
+            }
+            fillPaint.color = Color.argb(52, Color.red(accent), Color.green(accent), Color.blue(accent))
+            strokePaint.color = accent
+            badgeBgPaint.color = accent
+
             val r = RectF(target.boxBounds)
             canvas.drawRoundRect(r, radius, radius, fillPaint)
             canvas.drawRoundRect(r, radius, radius, strokePaint)

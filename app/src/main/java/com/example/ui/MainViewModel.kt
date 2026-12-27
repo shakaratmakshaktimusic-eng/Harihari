@@ -15,6 +15,7 @@ import com.example.model.AutomationConfig
 import com.example.model.DetectionStrategy
 import com.example.model.PlatformProfile
 import com.example.model.ScrollMode
+import com.example.model.ScrollStepSize
 import com.example.model.SelectionMode
 import com.example.model.SessionStatus
 import com.example.model.TapAnchor
@@ -116,6 +117,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.saveConfig(updated) }
     }
 
+    fun updateScrollStepSize(step: ScrollStepSize) {
+        val updated = ServiceBridge.config.value.copy(scrollStepSize = step)
+        ServiceBridge.updateConfig(updated)
+        viewModelScope.launch { repo.saveConfig(updated) }
+    }
+
     fun updateSelectionMode(mode: SelectionMode) {
         val updated = ServiceBridge.config.value.copy(selectionMode = mode)
         ServiceBridge.updateConfig(updated)
@@ -139,6 +146,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateStrictBoxOnly(enabled: Boolean) {
         val updated = ServiceBridge.config.value.copy(strictBoxOnly = enabled)
+        ServiceBridge.updateConfig(updated)
+        viewModelScope.launch { repo.saveConfig(updated) }
+    }
+
+    fun updateUseVisualDetection(enabled: Boolean) {
+        val updated = ServiceBridge.config.value.copy(useVisualDetection = enabled)
         ServiceBridge.updateConfig(updated)
         viewModelScope.launch { repo.saveConfig(updated) }
     }
