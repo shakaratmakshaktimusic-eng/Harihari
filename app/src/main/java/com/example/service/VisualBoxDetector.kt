@@ -42,7 +42,7 @@ object VisualBoxDetector {
     private const val MIN_CONFIDENCE = 0.52f
     private const val MIN_CONFIDENCE_HINT = 0.48f
     private const val HIGH_CONFIDENCE_HINT_ALONE = 0.78f
-    private const val DEFAULT_MAX_WIDTH = 420
+    private const val DEFAULT_MAX_WIDTH = 540
 
     private const val HYP_NONE = 0
     private const val HYP_HOLLOW_CIRCLE = 1
