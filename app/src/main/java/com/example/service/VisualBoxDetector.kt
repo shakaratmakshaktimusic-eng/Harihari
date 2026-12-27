@@ -751,7 +751,7 @@ object VisualBoxDetector {
         if (x0 >= x1 || y0 >= y1) return
         val w = s.width
         val h = s.height
-        val suppressDist = max(10, max(6, minR))
+        val suppressDist = max(4, minR / 3)
         val suppressDistSq = suppressDist * suppressDist
 
         var y = y0
@@ -939,12 +939,57 @@ object VisualBoxDetector {
 
         val rLo = max(minR, baseR - 1)
         val rHi = min(maxR, baseR + 1)
+        val checkBothHollow = (primaryHyp == HYP_HOLLOW_CIRCLE || primaryHyp == HYP_HOLLOW_SQUARE) &&
+            hasCircleCoarse && hasSquareCoarse
 
-        // Tightened 5x5x3 center-first search running ONLY the winning coarse hypothesis.
+        // If coarse hit was a filled disk, snap (baseX, baseY) toward the disk's color centroid
+        // so refinement locks on the exact center instead of drifting to one side.
+        var startX = baseX
+        var startY = baseY
+        if (primaryHyp == HYP_FILLED_SHAPE) {
+            val snapSpan = (baseR * 1.15f).roundToInt().coerceAtLeast(4)
+            val cCenter = s.pixels[baseY.coerceIn(0, h - 1) * w + baseX.coerceIn(0, w - 1)]
+            val centerSat = argbSaturation(cCenter)
+            val centerL = argbLuma(cCenter)
+            val refIsSat = centerSat >= 0.35f
+            val refIsBright = !refIsSat && centerL >= 200
+            val refIsDark = !refIsSat && centerL <= 55
+            if (refIsSat || refIsBright || refIsDark) {
+                var sumX = 0L
+                var sumY = 0L
+                var cnt = 0L
+                for (py in max(0, baseY - snapSpan)..min(h - 1, baseY + snapSpan)) {
+                    val rowOff = py * w
+                    for (px in max(0, baseX - snapSpan)..min(w - 1, baseX + snapSpan)) {
+                        val c = s.pixels[rowOff + px]
+                        val ok = when {
+                            refIsSat -> colorDist(c, cCenter) <= 80
+                            refIsBright -> argbLuma(c) >= 200 && argbSaturation(c) <= 0.22f
+                            else -> argbLuma(c) <= 55 && argbSaturation(c) <= 0.30f
+                        }
+                        if (ok) {
+                            sumX += px
+                            sumY += py
+                            cnt++
+                        }
+                    }
+                }
+                if (cnt >= 16L) {
+                    val cxSnap = (sumX.toFloat() / cnt.toFloat()).roundToInt()
+                    val cySnap = (sumY.toFloat() / cnt.toFloat()).roundToInt()
+                    if (abs(cxSnap - baseX) <= baseR && abs(cySnap - baseY) <= baseR) {
+                        startX = cxSnap
+                        startY = cySnap
+                    }
+                }
+            }
+        }
+
+        // Tightened 5x5x3 center-first search with hollow circle/square disambiguation.
         for (oy in REFINE_OFFSETS) {
-            val ry = baseY + oy
+            val ry = startY + oy
             for (ox in REFINE_OFFSETS) {
-                val rx = baseX + ox
+                val rx = startX + ox
 
                 for (rIdx in 0 until 3) {
                     val r = when (rIdx) {
@@ -962,33 +1007,63 @@ object VisualBoxDetector {
 
                     when (primaryHyp) {
                         HYP_HOLLOW_CIRCLE -> {
-                            val score = scoreHollowCircle(
+                            val cScore = scoreHollowCircle(
                                 s, rx, ry, r, off,
                                 band = 1,
                                 isRefinement = true,
                                 fromTileHint = fromTileHint
                             )
-                            if (score > bestScore) {
-                                bestScore = score
+                            if (cScore > bestScore) {
+                                bestScore = cScore
                                 bestCx = rx
                                 bestCy = ry
                                 bestR = r
                                 bestShape = VisualBoxShape.CIRCLE
                             }
+                            if (checkBothHollow) {
+                                val sScore = scoreHollowSquare(
+                                    s, rx, ry, r, off,
+                                    band = 1,
+                                    isRefinement = true,
+                                    fromTileHint = fromTileHint
+                                )
+                                if (sScore > bestScore + 0.03f) {
+                                    bestScore = sScore
+                                    bestCx = rx
+                                    bestCy = ry
+                                    bestR = r
+                                    bestShape = VisualBoxShape.SQUARE
+                                }
+                            }
                         }
                         HYP_HOLLOW_SQUARE -> {
-                            val score = scoreHollowSquare(
+                            val sScore = scoreHollowSquare(
                                 s, rx, ry, r, off,
                                 band = 1,
                                 isRefinement = true,
                                 fromTileHint = fromTileHint
                             )
-                            if (score > bestScore) {
-                                bestScore = score
+                            if (sScore > bestScore) {
+                                bestScore = sScore
                                 bestCx = rx
                                 bestCy = ry
                                 bestR = r
                                 bestShape = VisualBoxShape.SQUARE
+                            }
+                            if (checkBothHollow) {
+                                val cScore = scoreHollowCircle(
+                                    s, rx, ry, r, off,
+                                    band = 1,
+                                    isRefinement = true,
+                                    fromTileHint = fromTileHint
+                                )
+                                if (cScore >= bestScore - 0.02f && cScore > 0f) {
+                                    bestScore = cScore
+                                    bestCx = rx
+                                    bestCy = ry
+                                    bestR = r
+                                    bestShape = VisualBoxShape.CIRCLE
+                                }
                             }
                         }
                         else -> {
