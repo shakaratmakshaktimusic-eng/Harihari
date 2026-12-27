@@ -131,8 +131,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateTimings(tapDelayMs: Long, scrollSettleMs: Long) {
         val updated = ServiceBridge.config.value.copy(
-            tapDelayMs = tapDelayMs.coerceIn(70L, 600L),
-            scrollSettleMs = scrollSettleMs.coerceIn(200L, 1000L)
+            tapDelayMs = tapDelayMs.coerceIn(35L, 500L),
+            scrollSettleMs = scrollSettleMs.coerceIn(90L, 600L)
         )
         ServiceBridge.updateConfig(updated)
         viewModelScope.launch { repo.saveConfig(updated) }

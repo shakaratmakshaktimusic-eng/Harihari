@@ -502,4 +502,88 @@ class VisualBoxDetectorTest {
         assertEquals(2.0f, snap.scaleY, 0.001f)
         assertEquals(540 * 1200, snap.pixels.size)
     }
+
+    @Test
+    fun `grid lattice completion fills white-glare missing circle in 4-col x 2-row grid`() {
+        val buf = IntArray(screenW * screenH) { rgb(18, 18, 18) }
+        val workBounds = Rect(0, 240, screenW, 2240)
+        val tileW = 264
+        val gap = 8
+        val tileH = 264
+        val startTop = 260
+
+        val tileRects = ArrayList<Rect>()
+        val expectedCenters = ArrayList<Pair<Int, Int>>()
+        val glareIndex = 2 // row 0, col 2 has pure bright white background obscuring its white ring
+
+        for (row in 0 until 2) {
+            for (col in 0 until 4) {
+                val idx = row * 4 + col
+                val left = col * (tileW + gap)
+                val top = startTop + row * (tileH + gap)
+                val rect = Rect(left, top, left + tileW, top + tileH)
+                tileRects.add(rect)
+
+                val cx = rect.right - 48
+                val cy = rect.top + 48
+                expectedCenters.add(cx to cy)
+
+                if (idx == glareIndex) {
+                    // Pure bright white tile background completely obscuring the white circle.
+                    fillRect(buf, screenW, screenH, rect.left, rect.top, rect.right, rect.bottom, rgb(255, 255, 255))
+                    drawHollowCircle(buf, screenW, screenH, cx, cy, 30f, 6f, rgb(255, 255, 255))
+                } else {
+                    fillGradientTile(
+                        buf, screenW, screenH, rect,
+                        45 + row * 20 + col * 8,
+                        60 + col * 10,
+                        80 + row * 12,
+                        delta = 38
+                    )
+                    drawHollowCircle(buf, screenW, screenH, cx, cy, 30f, 6f, rgb(255, 255, 255))
+                }
+            }
+        }
+
+        val snapshot = VisualBoxDetector.createSnapshotFromArgb(buf, screenW, screenH)
+
+        for (hints in listOf(tileRects, emptyList())) {
+            val detected = VisualBoxDetector.detectSelectionBoxes(
+                snapshot = snapshot,
+                workBoundsScreen = workBounds,
+                density = density,
+                tileHintsScreen = hints
+            )
+            assertEquals(
+                "Expected all 8 circles via lattice completion (hints=${hints.isNotEmpty()})",
+                8,
+                detected.size
+            )
+
+            for (i in 0 until 8) {
+                val cand = detected[i]
+                val (expX, expY) = expectedCenters[i]
+                assertTrue(
+                    "Circle $i X mismatch (hints=${hints.isNotEmpty()}): got ${cand.x}, expected $expX",
+                    abs(cand.x - expX) <= 12f
+                )
+                assertTrue(
+                    "Circle $i Y mismatch (hints=${hints.isNotEmpty()}): got ${cand.y}, expected $expY",
+                    abs(cand.y - expY) <= 12f
+                )
+                assertEquals(VisualBoxShape.CIRCLE, cand.shape)
+                assertFalse("Circle $i should be unselected", cand.isSelected)
+                if (i == glareIndex) {
+                    assertTrue("Filled hole confidence should be >= 0.52f", cand.confidence >= 0.52f)
+                }
+            }
+
+            // Confirm strict reading order: row 0 left-to-right, then row 1 left-to-right.
+            for (col in 1 until 4) {
+                assertTrue("Row 0 must be left-to-right", detected[col].x > detected[col - 1].x)
+                assertTrue("Row 1 must be left-to-right", detected[4 + col].x > detected[4 + col - 1].x)
+            }
+            assertTrue("Row 1 must be below Row 0", detected[4].y > detected[0].y)
+        }
+    }
 }

@@ -40,8 +40,21 @@ object VisualBoxDetector {
 
     private const val NUM_ANGLES = 16
     private const val MIN_CONFIDENCE = 0.52f
+    private const val MIN_CONFIDENCE_HINT = 0.48f
     private const val HIGH_CONFIDENCE_HINT_ALONE = 0.78f
-    private const val DEFAULT_MAX_WIDTH = 540
+    private const val DEFAULT_MAX_WIDTH = 420
+
+    private const val HYP_NONE = 0
+    private const val HYP_HOLLOW_CIRCLE = 1
+    private const val HYP_HOLLOW_SQUARE = 2
+    private const val HYP_FILLED_SHAPE = 3
+
+    private const val PRECHECK_BRIGHT = 1
+    private const val PRECHECK_DARK = 2
+    private const val PRECHECK_FILLED = 4
+
+    // Center-first refinement order so high-confidence peaks skip outer/corner checks early.
+    private val REFINE_OFFSETS = intArrayOf(0, -1, 1, -2, 2)
 
     private val COS16 = FloatArray(NUM_ANGLES) { i ->
         cos(2.0 * Math.PI * i / NUM_ANGLES).toFloat()
@@ -64,19 +77,27 @@ object VisualBoxDetector {
         val fromTileHint: Boolean
     )
 
+    private data class CoordCluster(
+        val center: Float,
+        val count: Int
+    )
+
     private class DetectionScratch(
         val pixels: IntArray,
         val luma: IntArray,
         val width: Int,
         val height: Int
     ) {
-        val ringL = IntArray(NUM_ANGLES)
+        val ringMaxL = IntArray(NUM_ANGLES)
+        val ringMinL = IntArray(NUM_ANGLES)
+        val ringExactL = IntArray(NUM_ANGLES)
         val inL = IntArray(NUM_ANGLES)
         val outL = IntArray(NUM_ANGLES)
         val passBright = BooleanArray(NUM_ANGLES)
         val passDark = BooleanArray(NUM_ANGLES)
 
-        val sqBorderL = IntArray(20)
+        val sqBorderMaxL = IntArray(20)
+        val sqBorderMinL = IntArray(20)
         val sqInL = IntArray(20)
         val sqOutL = IntArray(20)
         val sqInColors = IntArray(20)
@@ -230,9 +251,9 @@ object VisualBoxDetector {
         val workY1 = (workBoundsScreen.bottom / scaleY).roundToInt().coerceIn(workY0 + 1, h)
         if (workX1 - workX0 < 16 || workY1 - workY0 < 16) return emptyList()
 
-        val minR = (8f * dpScale).roundToInt().coerceAtLeast(5)
-        val maxR = (14f * dpScale).roundToInt().coerceAtLeast(minR + 2)
-        val coarseStride = if (dpScale < 1.25f) 2 else 3
+        val minR = (6.5f * dpScale).roundToInt().coerceAtLeast(4)
+        val maxR = (15f * dpScale).roundToInt().coerceAtLeast(minR + 2)
+        val coarseStride = if (dpScale < 1.1f) 2 else 3
         val coarseBand = if (coarseStride >= 3) 2 else 1
         val radiiList = buildRadiiList(minR, maxR)
 
@@ -408,7 +429,25 @@ object VisualBoxDetector {
             }
         }
 
-        val finalFiltered = consensus.filter {
+        val completed = completeRegularGrid(
+            consensus = consensus,
+            scratch = scratch,
+            workX0 = workX0,
+            workY0 = workY0,
+            workX1 = workX1,
+            workY1 = workY1,
+            workBoundsScreen = workBoundsScreen,
+            overlayExpanded = overlayExpanded,
+            tileHintsScreen = tileHintsScreen,
+            scaleX = scaleX,
+            scaleY = scaleY,
+            safeDensity = safeDensity,
+            dpScale = dpScale,
+            minR = minR,
+            maxR = maxR
+        )
+
+        val finalFiltered = completed.filter {
             (it.isSelected && includeSelected) || (!it.isSelected && includeUnselected)
         }
         return sortReadingOrder(finalFiltered, 18f * safeDensity)
@@ -495,8 +534,12 @@ object VisualBoxDetector {
             return ScrollShiftResult(0, 1f, diffScore)
         }
 
-        // Convert work region to compact grayscale buffers (subsample X by 2 if wide).
-        val colStep = if (rw >= 160) 2 else 1
+        // Convert work region to compact grayscale buffers (subsample X by 3 when wide).
+        val colStep = when {
+            rw >= 180 -> 3
+            rw >= 120 -> 2
+            else -> 1
+        }
         val sw = (rw + colStep - 1) / colStep
         val prevL = IntArray(rh * sw)
         val currL = IntArray(rh * sw)
@@ -708,6 +751,8 @@ object VisualBoxDetector {
         if (x0 >= x1 || y0 >= y1) return
         val w = s.width
         val h = s.height
+        val suppressDist = max(10, max(6, minR))
+        val suppressDistSq = suppressDist * suppressDist
 
         var y = y0
         while (y < y1) {
@@ -716,40 +761,83 @@ object VisualBoxDetector {
                 if (x >= workX0 && x < workX1 && y >= workY0 && y < workY1) {
                     var coarseHitR = -1
                     var coarseBestScore = 0f
+                    var coarseHyp = HYP_NONE
+                    var hasCircleCoarse = false
+                    var hasSquareCoarse = false
+                    var hasFilledCoarse = false
 
                     for (ri in radiiList.indices) {
                         val r = radiiList[ri]
-                        val off = (r * 0.28f).roundToInt().coerceIn(band + 2, 6)
+                        val effBand = if (r <= 7) min(band, 1) else band
+                        val off = (r * 0.28f).roundToInt().coerceIn(min(effBand + 2, max(2, r - 2)), 6)
                         if (x - r - off < 0 || x + r + off >= w ||
                             y - r - off < 0 || y + r + off >= h
                         ) {
                             continue
                         }
-                        if (!passesFastCardinalPrecheck(s, x, y, r, off, band)) continue
+                        val precheck = passesFastCardinalPrecheck(s, x, y, r, off, effBand, fromTileHint)
+                        if (precheck == 0) continue
 
-                        val circleHit = scoreHollowCircle(s, x, y, r, off, band, isRefinement = false)
-                        if (circleHit > coarseBestScore) {
-                            coarseBestScore = circleHit
-                            coarseHitR = r
+                        if ((precheck and (PRECHECK_BRIGHT or PRECHECK_DARK)) != 0) {
+                            val circleHit = scoreHollowCircle(
+                                s, x, y, r, off, effBand,
+                                isRefinement = false,
+                                fromTileHint = fromTileHint
+                            )
+                            if (circleHit >= 0.40f) hasCircleCoarse = true
+                            if (circleHit > coarseBestScore) {
+                                coarseBestScore = circleHit
+                                coarseHitR = r
+                                coarseHyp = HYP_HOLLOW_CIRCLE
+                            }
+
+                            val sqHit = scoreHollowSquare(
+                                s, x, y, r, off, effBand,
+                                isRefinement = false,
+                                fromTileHint = fromTileHint
+                            )
+                            if (sqHit >= 0.40f) hasSquareCoarse = true
+                            if (sqHit > coarseBestScore) {
+                                coarseBestScore = sqHit
+                                coarseHitR = r
+                                coarseHyp = HYP_HOLLOW_SQUARE
+                            }
                         }
-                        val sqHit = scoreHollowSquare(s, x, y, r, off, band, isRefinement = false)
-                        if (sqHit > coarseBestScore) {
-                            coarseBestScore = sqHit
-                            coarseHitR = r
-                        }
-                        val filledHit = scoreFilledShapeFast(s, x, y, r, off)
-                        if (filledHit > coarseBestScore) {
-                            coarseBestScore = filledHit
-                            coarseHitR = r
+
+                        if ((precheck and PRECHECK_FILLED) != 0) {
+                            val filledHit = scoreFilledShapeFast(s, x, y, r, off)
+                            if (filledHit >= 0.42f) hasFilledCoarse = true
+                            if (filledHit > coarseBestScore) {
+                                coarseBestScore = filledHit
+                                coarseHitR = r
+                                coarseHyp = HYP_FILLED_SHAPE
+                            }
                         }
                     }
 
-                    if (coarseHitR > 0 && coarseBestScore >= 0.42f) {
-                        val refined = refineCandidate(
-                            s, x, y, coarseHitR, minR, maxR, fromTileHint
-                        )
-                        if (refined != null) {
-                            out.add(refined)
+                    val coarseMin = if (fromTileHint) 0.40f else 0.42f
+                    if (coarseHitR > 0 && coarseHyp != HYP_NONE && coarseBestScore >= coarseMin) {
+                        var suppressedByExisting = false
+                        for (k in out.size - 1 downTo 0) {
+                            val existing = out[k]
+                            val dx = x - existing.cx
+                            val dy = y - existing.cy
+                            if (dx * dx + dy * dy <= suppressDistSq &&
+                                existing.confidence >= coarseBestScore
+                            ) {
+                                suppressedByExisting = true
+                                break
+                            }
+                        }
+                        if (!suppressedByExisting) {
+                            val refined = refineCandidate(
+                                s, x, y, coarseHitR, coarseHyp,
+                                hasCircleCoarse, hasSquareCoarse, hasFilledCoarse,
+                                minR, maxR, fromTileHint
+                            )
+                            if (refined != null) {
+                                out.add(refined)
+                            }
                         }
                     }
                 }
@@ -760,7 +848,7 @@ object VisualBoxDetector {
     }
 
     /**
-     * Ultra-cheap 4-cardinal-direction filter rejecting flat solid areas and messy regions
+     * Ultra-cheap 4-cardinal-direction filter returning a bitmask of viable hypotheses
      * without running full 16-angle ring or square scoring.
      */
     private fun passesFastCardinalPrecheck(
@@ -769,12 +857,13 @@ object VisualBoxDetector {
         cy: Int,
         r: Int,
         off: Int,
-        band: Int
-    ): Boolean {
+        band: Int,
+        fromTileHint: Boolean
+    ): Int {
         val w = s.width
         val luma = s.luma
         val pixels = s.pixels
-        val minDiff = 18
+        val minDiff = if (fromTileHint) 14 else 18
 
         var brightHits = 0
         var darkHits = 0
@@ -789,7 +878,8 @@ object VisualBoxDetector {
             val dy = if (dir == 2) 1 else if (dir == 3) -1 else 0
 
             val inL = luma[(cy + dy * (r - off)) * w + (cx + dx * (r - off))]
-            val outL = luma[(cy + dy * (r + off)) * w + (cx + dx * (r + off))]
+            val outIdx = (cy + dy * (r + off)) * w + (cx + dx * (r + off))
+            val outL = luma[outIdx]
 
             var maxRing = 0
             var minRing = 255
@@ -802,10 +892,11 @@ object VisualBoxDetector {
             if (maxRing - inL >= minDiff && maxRing - outL >= minDiff) brightHits++
             if (inL - minRing >= minDiff && outL - minRing >= minDiff) darkHits++
 
-            val ic = pixels[(cy + dy * halfIn) * w + (cx + dx * halfIn)]
-            val oc = pixels[(cy + dy * (r + off)) * w + (cx + dx * (r + off))]
+            val inIdx = (cy + dy * halfIn) * w + (cx + dx * halfIn)
+            val ic = pixels[inIdx]
+            val oc = pixels[outIdx]
             val rc = pixels[(cy + dy * r) * w + (cx + dx * r)]
-            val il = argbLuma(ic)
+            val il = luma[inIdx]
             val sat = argbSaturation(ic)
             if (sat >= 0.36f || il >= 205 || il <= 48) {
                 filledInnerHits++
@@ -815,7 +906,11 @@ object VisualBoxDetector {
             }
         }
 
-        return brightHits >= 3 || darkHits >= 3 || (filledInnerHits >= 3 && edgeColorHits >= 3)
+        var mask = 0
+        if (brightHits >= 3) mask = mask or PRECHECK_BRIGHT
+        if (darkHits >= 3) mask = mask or PRECHECK_DARK
+        if (filledInnerHits >= 3 && edgeColorHits >= 3) mask = mask or PRECHECK_FILLED
+        return mask
     }
 
     private fun refineCandidate(
@@ -823,83 +918,170 @@ object VisualBoxDetector {
         baseX: Int,
         baseY: Int,
         baseR: Int,
+        primaryHyp: Int,
+        hasCircleCoarse: Boolean,
+        hasSquareCoarse: Boolean,
+        hasFilledCoarse: Boolean,
         minR: Int,
         maxR: Int,
         fromTileHint: Boolean
     ): RawCandidate? {
         val w = s.width
         val h = s.height
+        val minConf = if (fromTileHint) MIN_CONFIDENCE_HINT else MIN_CONFIDENCE
 
         var bestScore = 0f
         var bestCx = baseX
         var bestCy = baseY
         var bestR = baseR
-        var bestShape = VisualBoxShape.CIRCLE
-        var bestSelected = false
+        var bestShape = if (primaryHyp == HYP_HOLLOW_SQUARE) VisualBoxShape.SQUARE else VisualBoxShape.CIRCLE
+        var bestSelected = primaryHyp == HYP_FILLED_SHAPE
 
-        val rLo = max(minR, baseR - 2)
-        val rHi = min(maxR, baseR + 2)
+        val rLo = max(minR, baseR - 1)
+        val rHi = min(maxR, baseR + 1)
 
-        for (ry in (baseY - 3)..(baseY + 3)) {
-            for (rx in (baseX - 3)..(baseX + 3)) {
-                for (r in rLo..rHi) {
-                    val off = (r * 0.28f).roundToInt().coerceIn(3, 5)
+        // Tightened 5x5x3 center-first search running ONLY the winning coarse hypothesis.
+        for (oy in REFINE_OFFSETS) {
+            val ry = baseY + oy
+            val dyAbs = abs(oy)
+            for (ox in REFINE_OFFSETS) {
+                val rx = baseX + ox
+                val dxAbs = abs(ox)
+                if (dyAbs == 2 && dxAbs == 2 && bestScore >= 0.76f) continue
+                if ((dyAbs == 2 || dxAbs == 2) && bestScore >= 0.88f) continue
+
+                for (rIdx in 0 until 3) {
+                    val r = when (rIdx) {
+                        0 -> baseR
+                        1 -> baseR - 1
+                        else -> baseR + 1
+                    }
+                    if (r < rLo || r > rHi) continue
+                    val off = (r * 0.28f).roundToInt().coerceIn(min(3, max(2, r - 2)), 5)
                     if (rx - r - off < 0 || rx + r + off >= w ||
                         ry - r - off < 0 || ry + r + off >= h
                     ) {
                         continue
                     }
 
-                    // 1. Filled selected circle (also handles white-ringed blue/green selected circles!)
-                    val filledCircleScore = scoreFilledCircleStrict(s, rx, ry, r, off)
-                    if (filledCircleScore > bestScore) {
-                        bestScore = filledCircleScore
-                        bestCx = rx
-                        bestCy = ry
-                        bestR = r
-                        bestShape = VisualBoxShape.CIRCLE
-                        bestSelected = true
-                    }
-
-                    // 2. Filled selected square / rounded-square checkbox
-                    val filledSqScore = scoreFilledSquareStrict(s, rx, ry, r, off)
-                    if (filledSqScore > bestScore) {
-                        bestScore = filledSqScore
-                        bestCx = rx
-                        bestCy = ry
-                        bestR = r
-                        bestShape = VisualBoxShape.SQUARE
-                        bestSelected = true
-                    }
-
-                    // 3. Hollow circle (unselected or white-outlined)
-                    val hollowCircleScore = scoreHollowCircle(s, rx, ry, r, off, band = 1, isRefinement = true)
-                    if (hollowCircleScore > bestScore) {
-                        val isSel = classifyHollowInteriorSelected(s, rx, ry, (r * 0.68f).roundToInt(), isSquare = false)
-                        bestScore = hollowCircleScore
-                        bestCx = rx
-                        bestCy = ry
-                        bestR = r
-                        bestShape = VisualBoxShape.CIRCLE
-                        bestSelected = isSel
-                    }
-
-                    // 4. Hollow square / rounded-square checkbox
-                    val hollowSqScore = scoreHollowSquare(s, rx, ry, r, off, band = 1, isRefinement = true)
-                    if (hollowSqScore > bestScore) {
-                        val isSel = classifyHollowInteriorSelected(s, rx, ry, (r * 0.68f).roundToInt(), isSquare = true)
-                        bestScore = hollowSqScore
-                        bestCx = rx
-                        bestCy = ry
-                        bestR = r
-                        bestShape = VisualBoxShape.SQUARE
-                        bestSelected = isSel
+                    when (primaryHyp) {
+                        HYP_HOLLOW_CIRCLE -> {
+                            val score = scoreHollowCircle(
+                                s, rx, ry, r, off,
+                                band = 1,
+                                isRefinement = true,
+                                fromTileHint = fromTileHint
+                            )
+                            if (score > bestScore) {
+                                bestScore = score
+                                bestCx = rx
+                                bestCy = ry
+                                bestR = r
+                                bestShape = VisualBoxShape.CIRCLE
+                            }
+                        }
+                        HYP_HOLLOW_SQUARE -> {
+                            val score = scoreHollowSquare(
+                                s, rx, ry, r, off,
+                                band = 1,
+                                isRefinement = true,
+                                fromTileHint = fromTileHint
+                            )
+                            if (score > bestScore) {
+                                bestScore = score
+                                bestCx = rx
+                                bestCy = ry
+                                bestR = r
+                                bestShape = VisualBoxShape.SQUARE
+                            }
+                        }
+                        else -> {
+                            val filledCircleScore = scoreFilledCircleStrict(s, rx, ry, r, off)
+                            if (filledCircleScore > bestScore) {
+                                bestScore = filledCircleScore
+                                bestCx = rx
+                                bestCy = ry
+                                bestR = r
+                                bestShape = VisualBoxShape.CIRCLE
+                                bestSelected = true
+                            } else if (filledCircleScore <= 0f) {
+                                val filledSqScore = scoreFilledSquareStrict(s, rx, ry, r, off)
+                                if (filledSqScore > bestScore) {
+                                    bestScore = filledSqScore
+                                    bestCx = rx
+                                    bestCy = ry
+                                    bestR = r
+                                    bestShape = VisualBoxShape.SQUARE
+                                    bestSelected = true
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        if (bestScore < MIN_CONFIDENCE) return null
+        // Single-eval interior check & white-ringed filled disambiguation for hollow winners.
+        if (bestScore >= minConf && (primaryHyp == HYP_HOLLOW_CIRCLE || primaryHyp == HYP_HOLLOW_SQUARE)) {
+            val isSq = bestShape == VisualBoxShape.SQUARE
+            val bestOff = (bestR * 0.28f).roundToInt().coerceIn(min(3, max(2, bestR - 2)), 5)
+            val hollowSel = classifyHollowInteriorSelected(
+                s, bestCx, bestCy, (bestR * 0.68f).roundToInt(), isSquare = isSq
+            )
+            if (hollowSel) {
+                bestSelected = true
+            } else if (hasFilledCoarse) {
+                val filledScore = if (isSq) {
+                    scoreFilledSquareStrict(s, bestCx, bestCy, bestR, bestOff)
+                } else {
+                    scoreFilledCircleStrict(s, bestCx, bestCy, bestR, bestOff)
+                }
+                if (filledScore >= minConf) {
+                    bestSelected = true
+                    bestScore = max(bestScore, filledScore)
+                }
+            }
+        }
+
+        // Fast fallback at center only when the primary hypothesis missed.
+        if (bestScore < minConf) {
+            val baseOff = (baseR * 0.28f).roundToInt().coerceIn(min(3, max(2, baseR - 2)), 5)
+            if (baseX - baseR - baseOff >= 0 && baseX + baseR + baseOff < w &&
+                baseY - baseR - baseOff >= 0 && baseY + baseR + baseOff < h
+            ) {
+                if (primaryHyp != HYP_FILLED_SHAPE && hasFilledCoarse) {
+                    val fc = scoreFilledCircleStrict(s, baseX, baseY, baseR, baseOff)
+                    if (fc > bestScore) {
+                        bestScore = fc; bestCx = baseX; bestCy = baseY; bestR = baseR
+                        bestShape = VisualBoxShape.CIRCLE; bestSelected = true
+                    } else if (fc <= 0f) {
+                        val fs = scoreFilledSquareStrict(s, baseX, baseY, baseR, baseOff)
+                        if (fs > bestScore) {
+                            bestScore = fs; bestCx = baseX; bestCy = baseY; bestR = baseR
+                            bestShape = VisualBoxShape.SQUARE; bestSelected = true
+                        }
+                    }
+                }
+                if (bestScore < minConf && primaryHyp != HYP_HOLLOW_CIRCLE && hasCircleCoarse) {
+                    val hc = scoreHollowCircle(s, baseX, baseY, baseR, baseOff, band = 1, isRefinement = true, fromTileHint = fromTileHint)
+                    if (hc > bestScore) {
+                        bestScore = hc; bestCx = baseX; bestCy = baseY; bestR = baseR
+                        bestShape = VisualBoxShape.CIRCLE
+                        bestSelected = classifyHollowInteriorSelected(s, baseX, baseY, (baseR * 0.68f).roundToInt(), isSquare = false)
+                    }
+                }
+                if (bestScore < minConf && primaryHyp != HYP_HOLLOW_SQUARE && hasSquareCoarse) {
+                    val hs = scoreHollowSquare(s, baseX, baseY, baseR, baseOff, band = 1, isRefinement = true, fromTileHint = fromTileHint)
+                    if (hs > bestScore) {
+                        bestScore = hs; bestCx = baseX; bestCy = baseY; bestR = baseR
+                        bestShape = VisualBoxShape.SQUARE
+                        bestSelected = classifyHollowInteriorSelected(s, baseX, baseY, (baseR * 0.68f).roundToInt(), isSquare = true)
+                    }
+                }
+            }
+        }
+
+        if (bestScore < minConf) return null
         return RawCandidate(
             cx = bestCx,
             cy = bestCy,
@@ -923,17 +1105,31 @@ object VisualBoxDetector {
         r: Int,
         off: Int,
         band: Int,
-        isRefinement: Boolean
+        isRefinement: Boolean,
+        fromTileHint: Boolean = false
     ): Float {
         val w = s.width
         val h = s.height
         val luma = s.luma
-        val ringL = s.ringL
+        val ringMaxL = s.ringMaxL
+        val ringMinL = s.ringMinL
+        val ringExactL = s.ringExactL
         val inL = s.inL
         val outL = s.outL
         val passB = s.passBright
         val passD = s.passDark
-        val minDiff = if (isRefinement) 22 else 20
+        val minDiff = when {
+            fromTileHint && isRefinement -> 16
+            fromTileHint -> 15
+            isRefinement -> 22
+            else -> 20
+        }
+        val minHits = when {
+            fromTileHint && isRefinement -> 10
+            fromTileHint -> 9
+            isRefinement -> 11
+            else -> 10
+        }
 
         var bCount = 0
         var dCount = 0
@@ -953,60 +1149,64 @@ object VisualBoxDetector {
             if (ix < 0 || ix >= w || iy < 0 || iy >= h || ox < 0 || ox >= w || oy < 0 || oy >= h) {
                 passB[i] = false
                 passD[i] = false
-                continue
-            }
+                ringMaxL[i] = -1
+                ringMinL[i] = -1
+                ringExactL[i] = -1
+            } else {
+                val il = luma[iy * w + ix]
+                val ol = luma[oy * w + ox]
+                inL[i] = il
+                outL[i] = ol
 
-            val il = luma[iy * w + ix]
-            val ol = luma[oy * w + ox]
-            inL[i] = il
-            outL[i] = ol
+                val exX = (cx + r * cosA).roundToInt().coerceIn(0, w - 1)
+                val exY = (cy + r * sinA).roundToInt().coerceIn(0, h - 1)
+                val exactL = luma[exY * w + exX]
+                ringExactL[i] = exactL
+                var rMax = exactL
+                var rMin = exactL
 
-            var rMax = 0
-            var rMin = 255
-            val exX = (cx + r * cosA).roundToInt().coerceIn(0, w - 1)
-            val exY = (cy + r * sinA).roundToInt().coerceIn(0, h - 1)
-            val exactL = luma[exY * w + exX]
-            rMax = exactL
-            rMin = exactL
-
-            if (band > 0) {
-                for (d in -band..band) {
-                    if (d == 0) continue
-                    val rx = (cx + (r + d) * cosA).roundToInt()
-                    val ry = (cy + (r + d) * sinA).roundToInt()
-                    if (rx in 0 until w && ry in 0 until h) {
-                        val rl = luma[ry * w + rx]
-                        if (rl > rMax) rMax = rl
-                        if (rl < rMin) rMin = rl
+                if (band > 0) {
+                    for (d in -band..band) {
+                        if (d == 0) continue
+                        val rx = (cx + (r + d) * cosA).roundToInt()
+                        val ry = (cy + (r + d) * sinA).roundToInt()
+                        if (rx in 0 until w && ry in 0 until h) {
+                            val rl = luma[ry * w + rx]
+                            if (rl > rMax) rMax = rl
+                            if (rl < rMin) rMin = rl
+                        }
                     }
+                }
+                ringMaxL[i] = rMax
+                ringMinL[i] = rMin
+
+                val bDiff = min(rMax - il, rMax - ol)
+                val dDiff = min(il - rMin, ol - rMin)
+
+                if (bDiff >= minDiff) {
+                    passB[i] = true
+                    bCount++
+                    bDiffSum += min(bDiff, 140)
+                    bQuad = bQuad or (1 shl (i ushr 2))
+                } else {
+                    passB[i] = false
+                }
+
+                if (dDiff >= minDiff) {
+                    passD[i] = true
+                    dCount++
+                    dDiffSum += min(dDiff, 140)
+                    dQuad = dQuad or (1 shl (i ushr 2))
+                } else {
+                    passD[i] = false
                 }
             }
 
-            val bDiff = min(rMax - il, rMax - ol)
-            val dDiff = min(il - rMin, ol - rMin)
-
-            if (bDiff >= minDiff) {
-                passB[i] = true
-                ringL[i] = rMax
-                bCount++
-                bDiffSum += min(bDiff, 140)
-                bQuad = bQuad or (1 shl (i ushr 2))
-            } else {
-                passB[i] = false
-            }
-
-            if (dDiff >= minDiff) {
-                passD[i] = true
-                if (!passB[i]) ringL[i] = rMin
-                dCount++
-                dDiffSum += min(dDiff, 140)
-                dQuad = dQuad or (1 shl (i ushr 2))
-            } else {
-                passD[i] = false
-            }
+            // Exact early exit: impossible to hit minHits in either polarity.
+            val remaining = NUM_ANGLES - 1 - i
+            if (bCount + remaining < minHits && dCount + remaining < minHits) return 0f
         }
 
-        val minHits = if (isRefinement) 11 else 10
         val tryBright = bCount >= minHits && bQuad == 0b1111
         val tryDark = dCount >= minHits && dQuad == 0b1111
         if (!tryBright && !tryDark) return 0f
@@ -1015,30 +1215,14 @@ object VisualBoxDetector {
         val count = if (isBright) bCount else dCount
         val passArr = if (isBright) passB else passD
         val diffSum = if (isBright) bDiffSum else dDiffSum
+        val cachedRing = if (isBright) ringMaxL else ringMinL
 
-        // Recompute exact selected-polarity ring values for uniformity check.
         val sb = s.sortBuf
         var m = 0
         for (i in 0 until NUM_ANGLES) {
             if (!passArr[i]) continue
-            val cosA = COS16[i]
-            val sinA = SIN16[i]
-            var bestL = luma[(cy + r * sinA).roundToInt().coerceIn(0, h - 1) * w +
-                (cx + r * cosA).roundToInt().coerceIn(0, w - 1)]
-            if (band > 0) {
-                for (d in -band..band) {
-                    if (d == 0) continue
-                    val rx = (cx + (r + d) * cosA).roundToInt()
-                    val ry = (cy + (r + d) * sinA).roundToInt()
-                    if (rx in 0 until w && ry in 0 until h) {
-                        val rl = luma[ry * w + rx]
-                        if (isBright && rl > bestL) bestL = rl
-                        if (!isBright && rl < bestL) bestL = rl
-                    }
-                }
-            }
-            ringL[i] = bestL
-            sb[m++] = bestL
+            val valL = cachedRing[i]
+            if (valL >= 0) sb[m++] = valL
         }
 
         if (m < minHits) return 0f
@@ -1047,14 +1231,17 @@ object VisualBoxDetector {
         // Check luminance uniformity along passing ring points.
         var uniformCount = 0
         var madSum = 0
+        val unifTol = if (fromTileHint) 48 else 44
         for (i in 0 until m) {
             val d = abs(sb[i] - medRing)
             madSum += d
-            if (d <= 44) uniformCount++
+            if (d <= unifTol) uniformCount++
         }
         val uniformRatio = uniformCount.toFloat() / m.toFloat()
         val mad = madSum.toFloat() / m.toFloat()
-        if (uniformRatio < 0.72f || mad > 36f) return 0f
+        val minUnifRatio = if (fromTileHint) 0.65f else 0.72f
+        val maxMad = if (fromTileHint) 42f else 36f
+        if (uniformRatio < minUnifRatio || mad > maxMad) return 0f
 
         // Quadrant balance: each quadrant needs >= 2 hits on refinement (or >=1 when close to edge).
         var fullQuadrants = 0
@@ -1070,17 +1257,17 @@ object VisualBoxDetector {
         // Reject solid-filled blobs or horizontal/vertical bars crossing the center.
         val centerL = luma[cy * w + cx]
         if (isBright && medRing < 105) return 0f
-        if (!isBright && medRing > 195) return 0f
+        val darkMaxLuma = if (fromTileHint) 215 else 195
+        if (!isBright && medRing > darkMaxLuma) return 0f
         if (isRefinement && abs(centerL - medRing) < 12 && count < 13) return 0f
 
-        // Also reward exact-radius alignment during refinement so center locks precisely.
+        // Also reward exact-radius alignment during refinement using cached exact ring luminance.
         var exactBonus = 0f
         if (isRefinement) {
             var exactHits = 0
             for (i in 0 until NUM_ANGLES) {
-                val exX = (cx + r * COS16[i]).roundToInt().coerceIn(0, w - 1)
-                val exY = (cy + r * SIN16[i]).roundToInt().coerceIn(0, h - 1)
-                val exL = luma[exY * w + exX]
+                val exL = ringExactL[i]
+                if (exL < 0) continue
                 val diff = if (isBright) min(exL - inL[i], exL - outL[i]) else min(inL[i] - exL, outL[i] - exL)
                 if (diff >= minDiff) exactHits++
             }
@@ -1105,15 +1292,22 @@ object VisualBoxDetector {
         half: Int,
         off: Int,
         band: Int,
-        isRefinement: Boolean
+        isRefinement: Boolean,
+        fromTileHint: Boolean = false
     ): Float {
         val w = s.width
         val hImg = s.height
         val luma = s.luma
-        val borderL = s.sqBorderL
+        val borderMaxL = s.sqBorderMaxL
+        val borderMinL = s.sqBorderMinL
         val inL = s.sqInL
         val outL = s.sqOutL
-        val minDiff = if (isRefinement) 22 else 20
+        val minDiff = when {
+            fromTileHint && isRefinement -> 18
+            fromTileHint -> 16
+            isRefinement -> 22
+            else -> 20
+        }
 
         var bTotal = 0
         var dTotal = 0
@@ -1121,6 +1315,8 @@ object VisualBoxDetector {
         var dDiffSum = 0
         var bEdgesGood = 0
         var dEdgesGood = 0
+        var bPossible = true
+        var dPossible = true
 
         var idx = 0
         for (edge in 0 until 4) {
@@ -1147,7 +1343,8 @@ object VisualBoxDetector {
                 val ix = bx - nx * off
                 val iy = by - ny * off
                 if (ox < 0 || ox >= w || oy < 0 || oy >= hImg || ix < 0 || ix >= w || iy < 0 || iy >= hImg) {
-                    borderL[idx] = -1
+                    borderMaxL[idx] = -1
+                    borderMinL[idx] = -1
                     inL[idx] = 0
                     outL[idx] = 0
                     idx++
@@ -1174,6 +1371,8 @@ object VisualBoxDetector {
                         }
                     }
                 }
+                borderMaxL[idx] = bMax
+                borderMinL[idx] = bMin
 
                 val bDiff = min(bMax - il, bMax - ol)
                 val dDiff = min(il - bMin, ol - bMin)
@@ -1187,11 +1386,12 @@ object VisualBoxDetector {
                     dTotal++
                     dDiffSum += min(dDiff, 140)
                 }
-                borderL[idx] = if (bDiff >= dDiff) bMax else bMin
                 idx++
             }
-            if (eBright >= 3) bEdgesGood++
-            if (eDark >= 3) dEdgesGood++
+            if (eBright >= 3) bEdgesGood++ else bPossible = false
+            if (eDark >= 3) dEdgesGood++ else dPossible = false
+            // Early exit: impossible to have 4 good edges in either polarity.
+            if (!bPossible && !dPossible) return 0f
         }
 
         val minHits = if (isRefinement) 16 else 14
@@ -1202,41 +1402,16 @@ object VisualBoxDetector {
         val isBright = if (tryBright && tryDark) bDiffSum >= dDiffSum else tryBright
         val totalHits = if (isBright) bTotal else dTotal
         val diffSum = if (isBright) bDiffSum else dDiffSum
+        val cachedBorder = if (isBright) borderMaxL else borderMinL
 
-        // Recompute chosen polarity border values for uniformity check.
         val sb = s.sortBuf
         var m = 0
-        for (edge in 0 until 4) {
-            for (k in 0 until 5) {
-                val along = (EDGE_OFFSETS[k] * half).roundToInt()
-                val bx: Int
-                val by: Int
-                val nx: Int
-                val ny: Int
-                when (edge) {
-                    0 -> { bx = cx + along; by = cy - half; nx = 0; ny = -1 }
-                    1 -> { bx = cx + along; by = cy + half; nx = 0; ny = 1 }
-                    2 -> { bx = cx - half; by = cy + along; nx = -1; ny = 0 }
-                    else -> { bx = cx + half; by = cy + along; nx = 1; ny = 0 }
-                }
-                var bestL = luma[by.coerceIn(0, hImg - 1) * w + bx.coerceIn(0, w - 1)]
-                if (band > 0) {
-                    for (d in -band..band) {
-                        if (d == 0) continue
-                        val sx = bx + nx * d
-                        val sy = by + ny * d
-                        if (sx in 0 until w && sy in 0 until hImg) {
-                            val sl = luma[sy * w + sx]
-                            if (isBright && sl > bestL) bestL = sl
-                            if (!isBright && sl < bestL) bestL = sl
-                        }
-                    }
-                }
-                val i = edge * 5 + k
-                val diff = if (isBright) min(bestL - inL[i], bestL - outL[i]) else min(inL[i] - bestL, outL[i] - bestL)
-                if (diff >= minDiff) {
-                    sb[m++] = bestL
-                }
+        for (i in 0 until 20) {
+            val bestL = cachedBorder[i]
+            if (bestL < 0) continue
+            val diff = if (isBright) min(bestL - inL[i], bestL - outL[i]) else min(inL[i] - bestL, outL[i] - bestL)
+            if (diff >= minDiff) {
+                sb[m++] = bestL
             }
         }
         if (m < minHits) return 0f
@@ -1253,7 +1428,8 @@ object VisualBoxDetector {
         if (unifHits.toFloat() / m.toFloat() < 0.75f || mad > 32f) return 0f
 
         if (isBright && medBorder < 105) return 0f
-        if (!isBright && medBorder > 195) return 0f
+        val darkMaxLuma = if (fromTileHint) 215 else 195
+        if (!isBright && medBorder > darkMaxLuma) return 0f
 
         // Circle vs Square disambiguation:
         // On a circle of radius `half`, the border passes through `(±0.707*half, ±0.707*half)`.
@@ -1301,6 +1477,7 @@ object VisualBoxDetector {
     ): Float {
         val w = s.width
         val pixels = s.pixels
+        val luma = s.luma
         val inR = (r * 0.68f).roundToInt().coerceAtLeast(3)
         var satCount = 0
         var brightDiskCount = 0
@@ -1310,18 +1487,21 @@ object VisualBoxDetector {
             val idx = i * 2
             val cosA = COS16[idx]
             val sinA = SIN16[idx]
-            val ic = pixels[(cy + (inR * sinA).roundToInt()) * w + (cx + (inR * cosA).roundToInt())]
-            val oc = pixels[(cy + ((r + off) * sinA).roundToInt()) * w + (cx + ((r + off) * cosA).roundToInt())]
+            val inIdx = (cy + (inR * sinA).roundToInt()) * w + (cx + (inR * cosA).roundToInt())
+            val outIdx = (cy + ((r + off) * sinA).roundToInt()) * w + (cx + ((r + off) * cosA).roundToInt())
+            val ic = pixels[inIdx]
+            val oc = pixels[outIdx]
             val sat = argbSaturation(ic)
-            val il = argbLuma(ic)
+            val il = luma[inIdx]
             if (sat >= 0.40f) satCount++
             if (il >= 210 && sat <= 0.20f) brightDiskCount++
             if (il <= 45 && sat <= 0.28f) darkDiskCount++
             if (colorDist(ic, oc) >= 48) edgeHits++
         }
-        val isDiskLike = satCount >= 5 || brightDiskCount >= 5 || darkDiskCount >= 5
-        if (!isDiskLike || edgeHits < 5) return 0f
-        return 0.50f
+        val bestDisk = max(satCount, max(brightDiskCount, darkDiskCount))
+        if (bestDisk < 5 || edgeHits < 5) return 0f
+        return (0.40f * (bestDisk.toFloat() / 8f) + 0.35f * (edgeHits.toFloat() / 8f))
+            .coerceIn(0f, 0.75f)
     }
 
     /**
@@ -1714,6 +1894,364 @@ object VisualBoxDetector {
             arr[j + 1] = key
         }
         return arr[count / 2]
+    }
+
+    /**
+     * Completes skipped boxes inside a detected regular 2D grid lattice (columns x rows).
+     * Only fills holes inside existing detected columns x existing detected rows so we never
+     * extrapolate into empty headers, bottom bars, or partial-row margins.
+     */
+    private fun completeRegularGrid(
+        consensus: List<VisualBoxCandidate>,
+        scratch: DetectionScratch,
+        workX0: Int,
+        workY0: Int,
+        workX1: Int,
+        workY1: Int,
+        workBoundsScreen: Rect,
+        overlayExpanded: Rect?,
+        tileHintsScreen: List<Rect>,
+        scaleX: Float,
+        scaleY: Float,
+        safeDensity: Float,
+        dpScale: Float,
+        minR: Int,
+        maxR: Int
+    ): List<VisualBoxCandidate> {
+        if (consensus.size < 3) return consensus
+        val highConf = consensus.filter { it.confidence >= MIN_CONFIDENCE }
+        if (highConf.size < 3) return consensus
+
+        var circleCount = 0
+        var squareCount = 0
+        var circleConf = 0f
+        var squareConf = 0f
+        for (c in highConf) {
+            if (c.shape == VisualBoxShape.CIRCLE) {
+                circleCount++
+                circleConf += c.confidence
+            } else {
+                squareCount++
+                squareConf += c.confidence
+            }
+        }
+        val majorityShape = when {
+            circleCount > squareCount -> VisualBoxShape.CIRCLE
+            squareCount > circleCount -> VisualBoxShape.SQUARE
+            circleConf >= squareConf -> VisualBoxShape.CIRCLE
+            else -> VisualBoxShape.SQUARE
+        }
+        val shapeMatches = highConf.filter { it.shape == majorityShape }
+        if (shapeMatches.size < 3) return consensus
+
+        val alignTol = 10f * safeDensity
+        var hasAlignedPair = false
+        for (i in shapeMatches.indices) {
+            val a = shapeMatches[i]
+            for (j in i + 1 until shapeMatches.size) {
+                val b = shapeMatches[j]
+                if (abs(a.x - b.x) <= alignTol || abs(a.y - b.y) <= alignTol) {
+                    hasAlignedPair = true
+                    break
+                }
+            }
+            if (hasAlignedPair) break
+        }
+        if (!hasAlignedPair) return consensus
+
+        val clusterTol = 12f * safeDensity
+        val cols = clusterCoords(shapeMatches.map { it.x }, clusterTol)
+        val rows = clusterCoords(shapeMatches.map { it.y }, clusterTol)
+        if (cols.size < 2 || rows.size < 2) return consensus
+
+        // Guard against sparse unrelated points creating a large empty lattice.
+        val occupancy = shapeMatches.size.toFloat() / (cols.size * rows.size).toFloat()
+        if (occupancy < 0.45f) return consensus
+
+        val minPitch = 32f * safeDensity
+        val colCenters = cols.map { it.center }
+        val rowCenters = rows.map { it.center }
+        val colPitch = computeDominantPitch(colCenters, minPitch) ?: return consensus
+        val rowPitch = computeDominantPitch(rowCenters, minPitch) ?: return consensus
+        if (cols.size >= 3 && !isRegularPitch(colCenters, colPitch)) return consensus
+        if (rows.size >= 3 && !isRegularPitch(rowCenters, rowPitch)) return consensus
+
+        val radArr = IntArray(shapeMatches.size)
+        for (i in shapeMatches.indices) {
+            val b = shapeMatches[i].boxBounds
+            val rx = (b.width() * 0.5f) / scaleX
+            val ry = (b.height() * 0.5f) / scaleY
+            radArr[i] = ((rx + ry) * 0.5f).roundToInt().coerceIn(minR, maxR)
+        }
+        val medianR = medianOf(radArr, radArr.size).coerceAtLeast(4)
+
+        val marginColor = sampleWorkMarginColor(scratch, workX0, workY0, workX1, workY1)
+        val patchR = (14f * dpScale).roundToInt().coerceAtLeast(6)
+        val existingMinDist = 18f * safeDensity
+        val halfSX = medianR * scaleX
+        val halfSY = medianR * scaleY
+
+        val result = ArrayList<VisualBoxCandidate>(consensus.size + 4)
+        result.addAll(consensus)
+
+        for (row in rows) {
+            val cy = row.center
+            for (col in cols) {
+                val cx = col.center
+                val ix = cx.roundToInt()
+                val iy = cy.roundToInt()
+
+                if (!workBoundsScreen.contains(ix, iy)) continue
+                if (overlayExpanded != null && overlayExpanded.contains(ix, iy)) continue
+
+                var exists = false
+                for (existing in consensus) {
+                    if (hypot(existing.x - cx, existing.y - cy) < existingMinDist) {
+                        exists = true
+                        break
+                    }
+                }
+                if (exists) continue
+
+                val sx = ((cx - 0.5f * (scaleX - 1f)) / scaleX).roundToInt().coerceIn(0, scratch.width - 1)
+                val sy = ((cy - 0.5f * (scaleY - 1f)) / scaleY).roundToInt().coerceIn(0, scratch.height - 1)
+
+                if (!isLikelyTileContent(scratch, sx, sy, patchR, marginColor, tileHintsScreen, ix, iy)) {
+                    continue
+                }
+
+                val isSelected = isFilledSelectedDiskAt(scratch, sx, sy, medianR, majorityShape)
+                val boxBounds = Rect(
+                    (cx - halfSX).roundToInt(),
+                    (cy - halfSY).roundToInt(),
+                    (cx + halfSX).roundToInt(),
+                    (cy + halfSY).roundToInt()
+                )
+                result.add(
+                    VisualBoxCandidate(
+                        x = cx,
+                        y = cy,
+                        boxBounds = boxBounds,
+                        isSelected = isSelected,
+                        shape = majorityShape,
+                        confidence = 0.70f
+                    )
+                )
+            }
+        }
+
+        return result
+    }
+
+    private fun clusterCoords(values: List<Float>, tolPx: Float): List<CoordCluster> {
+        if (values.isEmpty()) return emptyList()
+        val sorted = values.sorted()
+        val clusters = ArrayList<CoordCluster>()
+        var sum = sorted[0].toDouble()
+        var count = 1
+        var mean = sorted[0]
+
+        for (i in 1 until sorted.size) {
+            val v = sorted[i]
+            if (abs(v - mean) <= tolPx) {
+                sum += v
+                count++
+                mean = (sum / count).toFloat()
+            } else {
+                clusters.add(CoordCluster(mean, count))
+                sum = v.toDouble()
+                count = 1
+                mean = v
+            }
+        }
+        clusters.add(CoordCluster(mean, count))
+        return clusters
+    }
+
+    private fun computeDominantPitch(sortedCenters: List<Float>, minPitch: Float): Float? {
+        if (sortedCenters.size < 2) return null
+        val diffs = ArrayList<Float>(sortedCenters.size - 1)
+        for (i in 0 until sortedCenters.size - 1) {
+            val d = sortedCenters[i + 1] - sortedCenters[i]
+            if (d >= minPitch) diffs.add(d)
+        }
+        if (diffs.isEmpty()) return null
+        diffs.sort()
+        // Use the tightest cluster around the smallest valid spacing so a missing column doesn't skew pitch.
+        val base = diffs[0]
+        var sum = 0.0
+        var count = 0
+        for (d in diffs) {
+            if (d <= base * 1.28f) {
+                sum += d
+                count++
+            }
+        }
+        return if (count > 0) (sum / count).toFloat() else base
+    }
+
+    private fun isRegularPitch(sortedCenters: List<Float>, pitch: Float): Boolean {
+        if (sortedCenters.size < 3 || pitch <= 0f) return true
+        val totalDiffs = sortedCenters.size - 1
+        var goodDiffs = 0
+        for (i in 0 until totalDiffs) {
+            val d = sortedCenters[i + 1] - sortedCenters[i]
+            val near1x = abs(d - pitch) <= pitch * 0.25f
+            val near2x = abs(d - pitch * 2f) <= pitch * 0.35f
+            if (near1x || near2x) goodDiffs++
+        }
+        return goodDiffs * 2 >= totalDiffs
+    }
+
+    private fun sampleWorkMarginColor(
+        s: DetectionScratch,
+        workX0: Int,
+        workY0: Int,
+        workX1: Int,
+        workY1: Int
+    ): Int {
+        val w = s.width
+        val h = s.height
+        val pixels = s.pixels
+        val xLo = workX0.coerceIn(0, w - 1)
+        val xHi = (workX1 - 2).coerceIn(xLo, w - 1)
+        val yLo = (workY0 + 1).coerceIn(0, h - 1)
+        val yHi = (workY1 - 2).coerceIn(yLo, h - 1)
+
+        val rs = IntArray(24)
+        val gs = IntArray(24)
+        val bs = IntArray(24)
+        var n = 0
+
+        fun addSample(px: Int, py: Int) {
+            if (n >= 24) return
+            val c = pixels[py * w + px]
+            rs[n] = (c ushr 16) and 0xFF
+            gs[n] = (c ushr 8) and 0xFF
+            bs[n] = c and 0xFF
+            n++
+        }
+
+        val spanX = max(1, xHi - xLo)
+        val spanY = max(1, yHi - yLo)
+        for (i in 0 until 8) {
+            val px = xLo + (spanX * i) / 7
+            addSample(px, yLo)
+            addSample(px, yHi)
+        }
+        for (i in 1..4) {
+            val py = yLo + (spanY * i) / 5
+            addSample(xLo, py)
+            addSample(xHi, py)
+        }
+        if (n == 0) return (0xFF shl 24)
+        return (0xFF shl 24) or (medianOf(rs, n) shl 16) or (medianOf(gs, n) shl 8) or medianOf(bs, n)
+    }
+
+    private fun isLikelyTileContent(
+        s: DetectionScratch,
+        sx: Int,
+        sy: Int,
+        patchR: Int,
+        marginColor: Int,
+        tileHintsScreen: List<Rect>,
+        screenX: Int,
+        screenY: Int
+    ): Boolean {
+        for (tile in tileHintsScreen) {
+            if (tile.contains(screenX, screenY)) return true
+        }
+
+        val w = s.width
+        val h = s.height
+        val pixels = s.pixels
+        val luma = s.luma
+        val x0 = max(0, sx - patchR)
+        val x1 = min(w - 1, sx + patchR)
+        val y0 = max(0, sy - patchR)
+        val y1 = min(h - 1, sy + patchR)
+
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
+        var sumL = 0L
+        var count = 0
+
+        var y = y0
+        while (y <= y1) {
+            val row = y * w
+            var x = x0
+            while (x <= x1) {
+                val c = pixels[row + x]
+                sumR += (c ushr 16) and 0xFF
+                sumG += (c ushr 8) and 0xFF
+                sumB += c and 0xFF
+                sumL += luma[row + x]
+                count++
+                x += 2
+            }
+            y += 2
+        }
+        if (count == 0) return false
+
+        val meanR = (sumR / count).toInt()
+        val meanG = (sumG / count).toInt()
+        val meanB = (sumB / count).toInt()
+        val meanL = (sumL / count).toInt()
+        val avgColor = (0xFF shl 24) or (meanR shl 16) or (meanG shl 8) or meanB
+        if (colorDist(avgColor, marginColor) >= 24) return true
+
+        var madSum = 0L
+        y = y0
+        while (y <= y1) {
+            val row = y * w
+            var x = x0
+            while (x <= x1) {
+                madSum += abs(luma[row + x] - meanL)
+                x += 2
+            }
+            y += 2
+        }
+        return (madSum.toFloat() / count.toFloat()) >= 5.5f
+    }
+
+    /**
+     * Quick check at a lattice hole position to determine if the missing box is already selected
+     * (filled accent/white/black checkmark disk/box or hollow checked interior).
+     */
+    private fun isFilledSelectedDiskAt(
+        s: DetectionScratch,
+        cx: Int,
+        cy: Int,
+        r: Int,
+        shape: VisualBoxShape
+    ): Boolean {
+        val w = s.width
+        val h = s.height
+        val safeR = r.coerceAtLeast(4)
+        val off = (safeR * 0.28f).roundToInt().coerceIn(min(3, max(2, safeR - 2)), 6)
+
+        val dxs = intArrayOf(0, -1, 1, 0, 0)
+        val dys = intArrayOf(0, 0, 0, -1, 1)
+        for (i in dxs.indices) {
+            val px = cx + dxs[i]
+            val py = cy + dys[i]
+            if (px - safeR - off < 0 || px + safeR + off >= w ||
+                py - safeR - off < 0 || py + safeR + off >= h
+            ) {
+                continue
+            }
+            val score = if (shape == VisualBoxShape.SQUARE) {
+                scoreFilledSquareStrict(s, px, py, safeR, off)
+            } else {
+                scoreFilledCircleStrict(s, px, py, safeR, off)
+            }
+            if (score >= 0.45f) return true
+        }
+
+        return classifyHollowInteriorSelected(
+            s, cx, cy, (safeR * 0.68f).roundToInt(), isSquare = shape == VisualBoxShape.SQUARE
+        )
     }
 
     private fun argbLuma(argb: Int): Int {

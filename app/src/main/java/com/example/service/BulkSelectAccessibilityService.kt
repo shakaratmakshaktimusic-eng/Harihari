@@ -62,6 +62,9 @@ class BulkSelectAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var lastObservedScrollDeltaY = 0
+    @Volatile
+    private var pendingManualScrollNeedsMeasure = false
+    private var manualScrollShiftedByOsSinceSweep = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -194,15 +197,19 @@ class BulkSelectAccessibilityService : AccessibilityService() {
                 shiftTappedBoxesUp(deltaY)
                 lastScrollShiftPx = deltaY
                 lastScrollMethod = "Manual • OS"
+                manualScrollShiftedByOsSinceSweep = true
+                pendingManualScrollNeedsMeasure = false
             } else if (deltaY < 0) {
                 tappedBoxRects.clear()
+                manualScrollShiftedByOsSinceSweep = true
+                pendingManualScrollNeedsMeasure = false
             } else {
-                val toIdx = event.toIndex
-                if (lastScrollToIndex in 1 until toIdx) {
-                    val approxRowShift = (resources.displayMetrics.density * 140f).roundToInt()
-                    shiftTappedBoxesUp(approxRowShift)
+                // Gallery apps and custom grids frequently emit scrollDeltaY == 0.
+                // Measure real displacement from anchors or frame snapshot inside sweepCurrentViewport().
+                if (!manualScrollShiftedByOsSinceSweep) {
+                    pendingManualScrollNeedsMeasure = true
                 }
-                lastScrollToIndex = toIdx
+                lastScrollToIndex = event.toIndex
             }
             scheduleFollowScrollSweep(config.scrollSettleMs)
         }
@@ -237,6 +244,8 @@ class BulkSelectAccessibilityService : AccessibilityService() {
         lastScrollAnchors = emptyList()
         lastFrameSnapshot = null
         lastObservedScrollDeltaY = 0
+        pendingManualScrollNeedsMeasure = false
+        manualScrollShiftedByOsSinceSweep = false
     }
 
     private fun findBestAppRoot(): AccessibilityNodeInfo? {
@@ -433,7 +442,8 @@ class BulkSelectAccessibilityService : AccessibilityService() {
         var visualBoxesFound = 0
         var updatedDiagnostics = discovery.diagnostics
 
-        if (needsVisualScan || (captureSnapshotForScroll && visualEligible)) {
+        val hasEnoughAnchors = discovery.scrollAnchors.size >= 2
+        if (needsVisualScan || (captureSnapshotForScroll && visualEligible && !hasEnoughAnchors)) {
             snapshot = captureScreenSnapshot()
         }
 
@@ -591,11 +601,14 @@ class BulkSelectAccessibilityService : AccessibilityService() {
     private fun scheduleFollowScrollSweep(settleMs: Long) {
         followScrollDebounceJob?.cancel()
         followScrollDebounceJob = serviceScope.launch {
-            delay(settleMs.coerceIn(200L, 1200L))
+            delay(settleMs.coerceIn(110L, 600L))
             if (ServiceBridge.sessionStatus.value.isSelecting &&
                 ServiceBridge.config.value.scrollMode == ScrollMode.FOLLOW_SCROLL
             ) {
-                sweepCurrentViewport()
+                val needsMeasure = pendingManualScrollNeedsMeasure
+                pendingManualScrollNeedsMeasure = false
+                manualScrollShiftedByOsSinceSweep = false
+                sweepCurrentViewport(measureManualScrollShift = needsMeasure)
             }
         }
     }
@@ -603,11 +616,13 @@ class BulkSelectAccessibilityService : AccessibilityService() {
     private suspend fun runAutoScrollLoop() {
         var emptyRounds = 0
         var noMoveRounds = 0
+        var pendingProbe: HybridDiscovery? = null
 
         while (ServiceBridge.sessionStatus.value.isSelecting &&
             ServiceBridge.config.value.scrollMode == ScrollMode.AUTO_SCROLL
         ) {
-            val outcome = sweepCurrentViewport()
+            val outcome = sweepCurrentViewport(precomputed = pendingProbe)
+            pendingProbe = null
             if (outcome.blockedByDialog) {
                 pauseSelecting(outcome.blockReason.ifBlank { "Paused: popup open" })
                 break
@@ -632,15 +647,16 @@ class BulkSelectAccessibilityService : AccessibilityService() {
             lastObservedScrollDeltaY = 0
 
             val dragDistancePx = performZeroFlingScrollForward(workBounds)
-            val settleDelay = ServiceBridge.config.value.scrollSettleMs.coerceIn(260L, 1200L)
+            val settleDelay = ServiceBridge.config.value.scrollSettleMs.coerceIn(80L, 600L)
             delay(settleDelay)
 
             if (!ServiceBridge.sessionStatus.value.isSelecting) break
 
-            // Measure real displacement via (1) Anchor nodes, (2) Visual pixel correlation, (3) OS scrollDeltaY, (4) Drag distance
+            // Single post-scroll discovery pass: reused directly for displacement measurement AND
+            // passed into the next iteration's sweepCurrentViewport(precomputed = postProbe).
             val postProbe = discoverHybrid(
-                allowScreenshot = ServiceBridge.config.value.useVisualDetection && prevFrame != null,
-                captureSnapshotForScroll = prevFrame != null
+                allowScreenshot = true,
+                captureSnapshotForScroll = true
             )
 
             val maxPlausibleShift = max(dragDistancePx * 2, (workBounds.height() * 0.90f).roundToInt())
@@ -706,7 +722,7 @@ class BulkSelectAccessibilityService : AccessibilityService() {
 
             if (noMoveRounds >= 2) {
                 // One final sweep at the very bottom so last-row boxes are never left unselected
-                sweepCurrentViewport()
+                sweepCurrentViewport(precomputed = postProbe)
                 pauseSelecting("Done! Reached end of list")
                 break
             }
@@ -715,6 +731,8 @@ class BulkSelectAccessibilityService : AccessibilityService() {
                 pauseSelecting("No more boxes found")
                 break
             }
+
+            pendingProbe = postProbe
         }
     }
 
@@ -729,23 +747,90 @@ class BulkSelectAccessibilityService : AccessibilityService() {
         val frameSnapshot: FrameSnapshot? = null
     )
 
-    private suspend fun sweepCurrentViewport(): SweepOutcome {
-        val result = discoverHybrid(
+    private suspend fun sweepCurrentViewport(
+        precomputed: HybridDiscovery? = null,
+        measureManualScrollShift: Boolean = false
+    ): SweepOutcome {
+        val prevAnchors = lastScrollAnchors
+        val prevFrame = lastFrameSnapshot
+
+        val result = precomputed ?: discoverHybrid(
             allowScreenshot = true,
-            captureSnapshotForScroll = ServiceBridge.config.value.scrollMode == ScrollMode.AUTO_SCROLL
+            captureSnapshotForScroll = true
         ) ?: return SweepOutcome(0, 0, false)
 
+        if (result.isBlockingDialog) {
+            val diag = result.diagnostics.copy(
+                lastScrollShiftPx = lastScrollShiftPx,
+                scrollMethod = lastScrollMethod
+            )
+            ServiceBridge.updateSession {
+                it.copy(
+                    activePackageName = result.activePackage.ifBlank { it.activePackageName },
+                    matchedProfileName = result.profile.name,
+                    detectedBoxCount = 0,
+                    diagnostics = diag
+                )
+            }
+            return SweepOutcome(0, 0, blockedByDialog = true, blockReason = result.blockingReason)
+        }
+
+        if (measureManualScrollShift && (prevAnchors.isNotEmpty() || prevFrame != null)) {
+            val maxPlausibleShift = max(
+                result.workBounds.height(),
+                (resources.displayMetrics.density * 600f).roundToInt()
+            )
+            var measuredShift = 0
+            var shiftMethod = ""
+
+            if (prevAnchors.isNotEmpty() && result.scrollAnchors.isNotEmpty()) {
+                val anchorDelta = NodeSelectionEngine.measureAnchorScrollDelta(
+                    prevAnchors = prevAnchors,
+                    currAnchors = result.scrollAnchors,
+                    maxReasonableShiftPx = maxPlausibleShift
+                )
+                if (anchorDelta != null && anchorDelta > 4) {
+                    measuredShift = anchorDelta
+                    shiftMethod = "Manual • Anchor"
+                }
+            }
+
+            if (measuredShift == 0 && prevFrame != null && result.frameSnapshot != null) {
+                val visualShift = withContext(Dispatchers.Default) {
+                    VisualBoxDetector.measureVerticalScrollShift(
+                        prev = prevFrame,
+                        curr = result.frameSnapshot,
+                        workBoundsScreen = result.workBounds
+                    )
+                }
+                if (visualShift.confidence >= 0.35f && visualShift.shiftPx > 8) {
+                    measuredShift = visualShift.shiftPx
+                    shiftMethod = "Manual • Visual"
+                } else if (visualShift.confidence >= 0.35f && visualShift.shiftPx < -8) {
+                    tappedBoxRects.clear()
+                    lastScrollShiftPx = 0
+                    lastScrollMethod = "Manual • Up"
+                }
+            }
+
+            if (measuredShift > 0) {
+                lastScrollShiftPx = measuredShift
+                lastScrollMethod = shiftMethod
+                shiftTappedBoxesUp(measuredShift)
+            }
+        }
+
+        val updatedDiagnostics = result.diagnostics.copy(
+            lastScrollShiftPx = lastScrollShiftPx,
+            scrollMethod = lastScrollMethod
+        )
         ServiceBridge.updateSession {
             it.copy(
                 activePackageName = result.activePackage.ifBlank { it.activePackageName },
                 matchedProfileName = result.profile.name,
                 detectedBoxCount = result.candidates.size,
-                diagnostics = result.diagnostics
+                diagnostics = updatedDiagnostics
             )
-        }
-
-        if (result.isBlockingDialog) {
-            return SweepOutcome(0, 0, blockedByDialog = true, blockReason = result.blockingReason)
         }
 
         lastScrollAnchors = result.scrollAnchors
@@ -769,8 +854,9 @@ class BulkSelectAccessibilityService : AccessibilityService() {
             val isUniqueSignature = !candidate.signature.contains("|pos_") &&
                 !candidate.signature.startsWith("visual|") &&
                 (signatureCounts[candidate.signature] ?: 0) == 1
+            val sourceKind = result.sourceKinds[candidate] ?: PreviewSourceKind.FALLBACK
 
-            if (wasAlreadyTapped(candidate, isUniqueSignature)) continue
+            if (wasAlreadyTapped(candidate, isUniqueSignature, sourceKind, latestConfig.selectionMode)) continue
 
             // Guard against unexpected app switch mid-sweep
             val liveRoot = findBestAppRoot()
@@ -838,7 +924,7 @@ class BulkSelectAccessibilityService : AccessibilityService() {
                 preferencesRepo.incrementLifetimeSelected(1)
             }
 
-            delay(latestConfig.tapDelayMs.coerceIn(70L, 800L))
+            delay(latestConfig.tapDelayMs.coerceIn(35L, 500L))
         }
 
         return SweepOutcome(
@@ -865,7 +951,7 @@ class BulkSelectAccessibilityService : AccessibilityService() {
 
             if (actionWorked) {
                 if (!verifyState || stateNode == null) return true
-                delay(45L)
+                delay(25L)
                 val nowSelected = runCatching {
                     stateNode.refresh()
                     NodeSelectionEngine.isNodeOrDescendantSelected(stateNode, depth = 1)
@@ -878,14 +964,32 @@ class BulkSelectAccessibilityService : AccessibilityService() {
         return dispatchTapGesture(candidate.x, candidate.y)
     }
 
-    private fun wasAlreadyTapped(candidate: SelectionCandidate, isUniqueSignature: Boolean): Boolean {
+    private fun wasAlreadyTapped(
+        candidate: SelectionCandidate,
+        isUniqueSignature: Boolean,
+        sourceKind: PreviewSourceKind,
+        selectionMode: SelectionMode
+    ): Boolean {
         if (isUniqueSignature && tappedUniqueSignatures.contains(candidate.signature)) {
             return true
         }
         val cx = candidate.x.toInt()
         val cy = candidate.y.toInt()
+        val isConfirmedLiveState = sourceKind == PreviewSourceKind.VISUAL ||
+            isExplicitAccessibilityBox(candidate)
+        val isLiveTargetState = if (selectionMode == SelectionMode.DESELECT) {
+            candidate.alreadySelected
+        } else {
+            !candidate.alreadySelected
+        }
+        if (isConfirmedLiveState && isLiveTargetState) {
+            val thresholdPx = 10f * resources.displayMetrics.density
+            return tappedBoxRects.any { r ->
+                abs(r.centerX() - cx) < thresholdPx && abs(r.centerY() - cy) < thresholdPx
+            }
+        }
         return tappedBoxRects.any { r ->
-            r.contains(cx, cy) || overlapRatio(r, candidate.boxBounds) > 0.40f
+            r.contains(cx, cy) || overlapRatio(r, candidate.boxBounds) > 0.48f
         }
     }
 
@@ -936,7 +1040,7 @@ class BulkSelectAccessibilityService : AccessibilityService() {
 
     /**
      * Zero-fling controlled drag gesture.
-     * Uses a 2-stage drag + stationary hold (170ms) so Android's VelocityTracker drops to zero
+     * Uses a 2-stage drag + stationary hold (85ms) so Android's VelocityTracker drops to zero
      * before finger release — eliminating fling overshoot that skips rows in grids and lists!
      */
     private suspend fun performZeroFlingScrollForward(workBounds: Rect): Int {
@@ -1007,16 +1111,16 @@ class BulkSelectAccessibilityService : AccessibilityService() {
                 moveTo(x, startY)
                 lineTo(x, endY)
             }
-            val dragStroke = GestureDescription.StrokeDescription(movePath, 0L, 480L, true)
+            val dragStroke = GestureDescription.StrokeDescription(movePath, 0L, 260L, true)
             val dragGesture = GestureDescription.Builder().addStroke(dragStroke).build()
             if (!awaitGesture(dragGesture)) return false
 
-            // Hold motionless at destination for 170ms to zero out VelocityTracker (eliminates fling!)
+            // Hold motionless at destination for 85ms to zero out VelocityTracker (eliminates fling!)
             val holdPath = Path().apply {
                 moveTo(x, endY)
                 lineTo(x, endY)
             }
-            val holdStroke = dragStroke.continueStroke(holdPath, 0L, 170L, false)
+            val holdStroke = dragStroke.continueStroke(holdPath, 0L, 85L, false)
             val holdGesture = GestureDescription.Builder().addStroke(holdStroke).build()
             return awaitGesture(holdGesture)
         } else {
@@ -1024,14 +1128,14 @@ class BulkSelectAccessibilityService : AccessibilityService() {
                 moveTo(x, startY)
                 lineTo(x, endY)
             }
-            val stroke = GestureDescription.StrokeDescription(slowPath, 0L, 700L)
+            val stroke = GestureDescription.StrokeDescription(slowPath, 0L, 420L)
             return awaitGesture(GestureDescription.Builder().addStroke(stroke).build())
         }
     }
 
     private suspend fun dispatchTapGesture(x: Float, y: Float): Boolean {
         val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 42L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 28L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return awaitGesture(gesture)
     }
@@ -1057,18 +1161,33 @@ class BulkSelectAccessibilityService : AccessibilityService() {
         }
     }
 
+    private sealed class ScreenshotAttempt {
+        data class Success(val snapshot: FrameSnapshot?) : ScreenshotAttempt()
+        data class Failure(val errorCode: Int) : ScreenshotAttempt()
+    }
+
     private suspend fun captureScreenSnapshot(): FrameSnapshot? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         val now = SystemClock.uptimeMillis()
         val elapsed = now - lastScreenshotTimestampMs
-        if (elapsed in 0..340L) {
-            delay(350L - elapsed)
+        if (elapsed in 0..180L) {
+            delay(190L - elapsed)
         }
-        return captureScreenshotApi30()
+        return when (val first = captureScreenshotApi30()) {
+            is ScreenshotAttempt.Success -> first.snapshot
+            is ScreenshotAttempt.Failure -> {
+                if (first.errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                    delay(150L)
+                    (captureScreenshotApi30() as? ScreenshotAttempt.Success)?.snapshot
+                } else {
+                    null
+                }
+            }
+        }
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
-    private suspend fun captureScreenshotApi30(): FrameSnapshot? {
+    private suspend fun captureScreenshotApi30(): ScreenshotAttempt {
         return suspendCancellableCoroutine { cont ->
             lastScreenshotTimestampMs = SystemClock.uptimeMillis()
             takeScreenshot(
@@ -1091,11 +1210,11 @@ class BulkSelectAccessibilityService : AccessibilityService() {
                                 null
                             }
                         }.getOrNull()
-                        if (cont.isActive) cont.resume(snapshot)
+                        if (cont.isActive) cont.resume(ScreenshotAttempt.Success(snapshot))
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        if (cont.isActive) cont.resume(null)
+                        if (cont.isActive) cont.resume(ScreenshotAttempt.Failure(errorCode))
                     }
                 }
             )

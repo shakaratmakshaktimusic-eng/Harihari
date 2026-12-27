@@ -579,8 +579,9 @@ fun AutomateScreen(
                             )
                         }
                         val speedLabel = when {
-                            config.tapDelayMs <= 140L -> "Fast"
-                            config.tapDelayMs <= 260L -> "Normal"
+                            config.tapDelayMs <= 60L -> "Turbo"
+                            config.tapDelayMs <= 115L -> "Fast"
+                            config.tapDelayMs <= 200L -> "Normal"
                             else -> "Gentle"
                         }
                         Surface(
@@ -597,12 +598,12 @@ fun AutomateScreen(
                         }
                     }
                     Slider(
-                        value = config.tapDelayMs.toFloat(),
+                        value = config.tapDelayMs.toFloat().coerceIn(35f, 350f),
                         onValueChange = { delay ->
-                            val settle = (delay.toLong() * 2 + 160L).coerceIn(360L, 900L)
+                            val settle = (delay.toLong() + 70L).coerceIn(100L, 420L)
                             onTimingsChange(delay.toLong(), settle)
                         },
-                        valueRange = 90f..400f,
+                        valueRange = 35f..350f,
                         colors = SliderDefaults.colors(
                             thumbColor = MaterialTheme.colorScheme.primary,
                             activeTrackColor = MaterialTheme.colorScheme.primary
