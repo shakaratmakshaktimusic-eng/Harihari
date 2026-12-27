@@ -84,9 +84,9 @@ object VisualBoxDetector {
         val sqBorderColors = IntArray(20)
 
         val diskInColors = IntArray(NUM_ANGLES)
-        val diskR = IntArray(NUM_ANGLES)
-        val diskG = IntArray(NUM_ANGLES)
-        val diskB = IntArray(NUM_ANGLES)
+        val diskR = IntArray(20)
+        val diskG = IntArray(20)
+        val diskB = IntArray(20)
 
         val sortBuf = IntArray(20)
     }
