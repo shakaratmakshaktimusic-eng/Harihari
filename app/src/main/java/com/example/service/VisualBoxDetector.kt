@@ -943,12 +943,8 @@ object VisualBoxDetector {
         // Tightened 5x5x3 center-first search running ONLY the winning coarse hypothesis.
         for (oy in REFINE_OFFSETS) {
             val ry = baseY + oy
-            val dyAbs = abs(oy)
             for (ox in REFINE_OFFSETS) {
                 val rx = baseX + ox
-                val dxAbs = abs(ox)
-                if (dyAbs == 2 && dxAbs == 2 && bestScore >= 0.76f) continue
-                if ((dyAbs == 2 || dxAbs == 2) && bestScore >= 0.88f) continue
 
                 for (rIdx in 0 until 3) {
                     val r = when (rIdx) {
